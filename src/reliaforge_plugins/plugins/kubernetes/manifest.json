@@ -1,0 +1,35 @@
+{
+  "id": "kubernetes",
+  "name": "Kubernetes",
+  "version": "1.0.0",
+  "description": "Inspect Kubernetes clusters, workloads, pods, Gateway API network, storage, events, SSE logs, exec terminal, and guarded actions.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [
+    {
+      "id": "ops_audit",
+      "version": "^1.0.0",
+      "optional": true
+    }
+  ],
+  "capabilities": [
+    "kubernetes.inventory",
+    "kubernetes.logs",
+    "kubernetes.actions"
+  ],
+  "frontend": {
+    "category": "Infrastructure",
+    "ui_mode": "esm",
+    "nav": [
+      {
+        "label": "Kubernetes",
+        "label_zh": "Kubernetes 集群",
+        "path": "",
+        "icon": "boxes",
+        "order": 30,
+        "section": "workspace"
+      }
+    ],
+    "provides_themes": []
+  }
+}
