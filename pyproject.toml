@@ -1,0 +1,94 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reliaforge-plugins"
+version = "0.1.0"
+description = "Official infrastructure, observability, audit, and console theme plugins for ReliaForge."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "Sajo Luo" }]
+dependencies = [
+  "reliaforge>=0.1.0",
+  "httpx>=0.28,<1",
+  "pyyaml>=6.0,<7",
+  "websockets>=14,<16",
+]
+
+[project.urls]
+Homepage = "https://reliaforge.dev/"
+Documentation = "https://reliaforge.dev/"
+Repository = "https://github.com/SajoLuo/reliaforge-plugins.git"
+Issues = "https://github.com/SajoLuo/reliaforge-plugins/issues"
+
+[project.entry-points."reliaforge.plugins"]
+official = "reliaforge_plugins.plugins"
+
+[project.optional-dependencies]
+ops-audit = []
+proxmox = []
+kubernetes = []
+observability = []
+gitops-argocd = []
+infra-overview = []
+homoshell-theme = []
+all = [
+  "reliaforge-plugins[ops-audit,proxmox,kubernetes,observability,gitops-argocd,infra-overview,homoshell-theme]",
+]
+dev = [
+  "coverage[toml]>=7.6,<8",
+  "httpx2>=2.12,<3",
+  "mypy>=1.14,<2",
+  "pytest>=9.0,<10",
+  "pytest-asyncio>=1.2,<2",
+  "ruff>=0.9,<1",
+  "types-PyYAML>=6.0.12,<7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reliaforge_plugins"]
+artifacts = ["src/reliaforge_plugins/plugins/*/ui/dist/**"]
+exclude = [
+  "src/reliaforge_plugins/plugins/*/ui/src/**",
+  "src/reliaforge_plugins/plugins/*/ui/node_modules/**",
+  "**/node_modules/**",
+  "**/*.map",
+]
+
+[tool.pytest.ini_options]
+addopts = "-q --strict-config --strict-markers -W error"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["reliaforge_plugins"]
+omit = ["src/reliaforge_plugins/plugins/*/ui/**"]
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+skip_covered = true
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["pydantic.mypy"]
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+explicit_package_bases = true
+files = ["src", "tests", "scripts"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "C90", "RUF"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
