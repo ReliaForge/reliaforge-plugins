@@ -160,4 +160,82 @@ describe("kubernetes plugin UI", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Events" }))
     expect(await screen.findByTestId("k8s-events-table")).toHaveTextContent("BackOff")
   })
+
+  it("handles null node metrics and validates explicit integer scale input", async () => {
+    const apiFetch = vi.fn(async (path: string, options?: { method?: string }) => {
+      if (path === "/plugins/kubernetes/summary") {
+        return {
+          cluster_name: "homelab-k3s",
+          configured: true,
+          read_only: false,
+          links: [],
+          nodes: [
+            {
+              name: "node-02",
+              ready: true,
+              version: "v1.35.5+k3s1",
+              roles: ["worker"],
+              internal_ip: "198.51.100.11",
+              cpu_usage_cores: null,
+              cpu_capacity_cores: 4,
+              mem_usage_bytes: null,
+              mem_capacity_bytes: 8000000000,
+            },
+          ],
+          counts: { namespaces: 1, pods_running: 1, pods_total: 1, deployments: 1, warning_events: 0 },
+        }
+      }
+      if (path === "/plugins/kubernetes/namespaces") {
+        return { namespaces: [{ name: "default", phase: "Active", pod_count: 1, actions_allowed: true }] }
+      }
+      if (path.startsWith("/plugins/kubernetes/workloads")) {
+        return {
+          workloads: [
+            {
+              kind: "Deployment",
+              namespace: "default",
+              name: "worker",
+              ready: 1,
+              desired: 1,
+              status: "healthy",
+              images: ["registry.example.com/worker:1.0"],
+              gitops_managed: false,
+              gitops_app: null,
+              allowed_actions: ["scale"],
+              created_at: "2026-11-01T00:00:00Z",
+            },
+          ],
+        }
+      }
+      if (path === "/plugins/kubernetes/actions/preview" && options?.method === "POST") {
+        return {
+          token: "example-token-placeholder",
+          action_id: "scale",
+          target: "Deployment/default/worker",
+          risk: "reversible",
+          summary: "Scale Deployment/default/worker to 3",
+          warnings: [],
+          expires_at: "2026-11-27T12:10:00Z",
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+    resetTestSdk({ apiFetch })
+
+    const Page = plugin.routes![0].element
+    render(<Page pluginId="kubernetes" />)
+
+    const nodesGrid = await screen.findByTestId("k8s-nodes-grid")
+    expect(nodesGrid).toHaveTextContent("No metrics")
+
+    fireEvent.click(await screen.findByRole("button", { name: "Scale" }))
+    const scaleInput = await screen.findByLabelText("Target replicas")
+    fireEvent.change(scaleInput, { target: { value: "" } })
+    fireEvent.click(screen.getByRole("button", { name: "Preview Scale" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("integer between 0 and 100")
+
+    fireEvent.change(scaleInput, { target: { value: "3" } })
+    fireEvent.click(screen.getByRole("button", { name: "Preview Scale" }))
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Scale Deployment/default/worker to 3")
+  })
 })

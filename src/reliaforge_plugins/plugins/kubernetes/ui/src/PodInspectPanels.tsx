@@ -12,7 +12,7 @@ import {
   type LogLine,
 } from "@reliaforge/plugin-sdk"
 import { X } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
 import { getK8sCopy } from "./i18n"
 import type { K8sManifestResponse, K8sPod, K8sPodLogsResponse, K8sWorkload } from "./types"
 
@@ -240,6 +240,14 @@ export function ManifestDrawer({
   const { locale } = useLocale()
   const copy = getK8sCopy(locale)
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose()
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [onClose])
+
   return (
     <div
       className="fixed inset-0 z-40 flex justify-end bg-inverse/55"
@@ -265,7 +273,7 @@ export function ManifestDrawer({
               </h2>
             ) : null}
           </div>
-          <Button type="button" variant="ghost" size="small" onClick={onClose}>
+          <Button type="button" variant="ghost" size="small" autoFocus onClick={onClose}>
             <X className="h-4 w-4" aria-hidden="true" />
             {copy.close}
           </Button>
@@ -305,7 +313,32 @@ export function ScalePromptModal({
 }) {
   const { locale } = useLocale()
   const copy = getK8sCopy(locale)
-  const [replicas, setReplicas] = useState(workload.desired)
+  const [rawReplicas, setRawReplicas] = useState(String(workload.desired))
+  const [validationError, setValidationError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onCancel()
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [onCancel])
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault()
+    const trimmed = rawReplicas.trim()
+    if (!/^\d+$/.test(trimmed)) {
+      setValidationError(copy.scaleInvalidError)
+      return
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+      setValidationError(copy.scaleInvalidError)
+      return
+    }
+    setValidationError(null)
+    onSubmit(parsed)
+  }
 
   return (
     <div
@@ -313,10 +346,11 @@ export function ScalePromptModal({
       role="presentation"
       onClick={onCancel}
     >
-      <div
+      <form
         role="dialog"
         aria-modal="true"
         aria-label={copy.scaleTitle}
+        onSubmit={handleSubmit}
         className="w-full max-w-sm rounded-lg border border-line bg-panel p-5 text-ink shadow-lift"
         onClick={(e) => e.stopPropagation()}
       >
@@ -332,21 +366,31 @@ export function ScalePromptModal({
           <input
             type="number"
             min={0}
-            max={50}
-            value={replicas}
-            onChange={(e) => setReplicas(Math.max(0, Number(e.target.value)))}
+            max={100}
+            step={1}
+            autoFocus
+            value={rawReplicas}
+            onChange={(e) => {
+              setRawReplicas(e.target.value)
+              setValidationError(null)
+            }}
             className="w-full rounded-md border border-line bg-canvas px-3 py-2 font-mono text-sm tabular-nums text-ink"
           />
         </label>
+        {validationError ? (
+          <p role="alert" className="mt-3 rounded-md bg-danger-soft px-3 py-2 text-xs text-danger-ink">
+            {validationError}
+          </p>
+        ) : null}
         <div className="mt-5 flex justify-end gap-2">
           <Button type="button" variant="secondary" size="small" onClick={onCancel}>
             {copy.cancelBtn}
           </Button>
-          <Button type="button" variant="primary" size="small" onClick={() => onSubmit(replicas)}>
+          <Button type="submit" variant="primary" size="small">
             {copy.scaleContinue}
           </Button>
         </div>
-      </div>
+      </form>
     </div>
   )
 }

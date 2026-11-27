@@ -110,4 +110,69 @@ describe("gitops_argocd plugin UI", () => {
     fireEvent.click(screen.getByText("Execute"))
     expect(await screen.findByTestId("argocd-action-notice")).toHaveTextContent("aud-0002")
   })
+
+  it("closes dialog and invalidates single-use token when execute fails or blocks", async () => {
+    const apiFetch = vi.fn(async (path: string, options?: { method?: string }) => {
+      if (path === "/plugins/gitops_argocd/applications") {
+        return {
+          configured: true,
+          read_only: false,
+          argocd_web_url: "https://argo.example.com",
+          applications: [
+            {
+              name: "core",
+              project: "platform",
+              namespace: "kube-system",
+              sync_status: "Synced",
+              health_status: "Healthy",
+              revision: "def5678",
+              self_heal: false,
+              prune: false,
+              out_of_sync_count: 0,
+              web_url: "",
+              allowed_actions: ["sync"],
+            },
+          ],
+        }
+      }
+      if (path === "/plugins/gitops_argocd/applications/core/actions/preview" && options?.method === "POST") {
+        return {
+          token: "example-token-placeholder",
+          action_id: "sync",
+          target: "core",
+          risk: "reversible",
+          summary: "Sync core",
+          warnings: [],
+          expires_at: "2026-11-27T12:10:00Z",
+        }
+      }
+      if (path === "/plugins/gitops_argocd/applications/core/actions/execute" && options?.method === "POST") {
+        return {
+          audit_id: "aud-0009",
+          action_id: "sync",
+          target: "core",
+          status: "blocked",
+          message: "Blocked by policy",
+          details: {},
+        }
+      }
+      throw new Error(`Unexpected call: ${path}`)
+    })
+    resetTestSdk({ apiFetch })
+
+    const Page = plugin.routes![0].element
+    render(<Page pluginId="gitops_argocd" />)
+
+    const table = await screen.findByTestId("argocd-apps-table")
+    expect(table).not.toHaveTextContent("Manual")
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync" }))
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Sync core")
+
+    fireEvent.click(screen.getByText("Execute"))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("Blocked by policy")
+    expect(alert).toHaveTextContent("aud-0009")
+    expect(screen.queryByRole("dialog")).toBeNull()
+  })
 })

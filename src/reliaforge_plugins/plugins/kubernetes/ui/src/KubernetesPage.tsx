@@ -27,7 +27,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ManifestDrawer, PodExecPanel, PodLogsPanel, ScalePromptModal } from "./PodInspectPanels"
 import { getK8sCopy } from "./i18n"
 import type {
@@ -111,6 +111,7 @@ export function KubernetesPage(_props: PluginPageProps) {
   const [pendingAction, setPendingAction] = useState<PendingK8sAction | null>(null)
   const [actionExecuting, setActionExecuting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const tabRequestIdRef = useRef(0)
 
   const loadClusterHeader = useCallback(async () => {
     setLoading(true)
@@ -131,6 +132,7 @@ export function KubernetesPage(_props: PluginPageProps) {
 
   const loadTabData = useCallback(async () => {
     if (!summary?.configured) return
+    const reqId = ++tabRequestIdRef.current
     setTabLoading(true)
     try {
       const nsParam = selectedNs ? `namespace=${encodeURIComponent(selectedNs)}` : ""
@@ -142,17 +144,20 @@ export function KubernetesPage(_props: PluginPageProps) {
         const res = await apiFetch<K8sWorkloadsResponse>(
           `/plugins/kubernetes/workloads${qs ? `?${qs}` : ""}`,
         )
+        if (reqId !== tabRequestIdRef.current) return
         setWorkloads(res.workloads)
       } else if (tab === "pods") {
         const res = await apiFetch<K8sPodsResponse>(
           `/plugins/kubernetes/pods${nsParam ? `?${nsParam}` : ""}`,
         )
+        if (reqId !== tabRequestIdRef.current) return
         setPods(res.pods)
       } else if (tab === "network") {
         const [netRes, stRes] = await Promise.all([
           apiFetch<K8sNetworkResponse>(`/plugins/kubernetes/network${nsParam ? `?${nsParam}` : ""}`),
           apiFetch<K8sStorageResponse>(`/plugins/kubernetes/storage${nsParam ? `?${nsParam}` : ""}`),
         ])
+        if (reqId !== tabRequestIdRef.current) return
         setNetwork(netRes)
         setPvcs(stRes.pvcs)
       } else {
@@ -163,12 +168,16 @@ export function KubernetesPage(_props: PluginPageProps) {
         const res = await apiFetch<K8sEventsResponse>(
           `/plugins/kubernetes/events?${params.toString()}`,
         )
+        if (reqId !== tabRequestIdRef.current) return
         setEvents(res.events)
       }
     } catch (err) {
+      if (reqId !== tabRequestIdRef.current) return
       setError(err instanceof Error ? err.message : copy.errorFallback)
     } finally {
-      setTabLoading(false)
+      if (reqId === tabRequestIdRef.current) {
+        setTabLoading(false)
+      }
     }
   }, [copy.errorFallback, eventTypeFilter, kindFilter, selectedNs, summary?.configured, tab])
 
@@ -230,14 +239,18 @@ export function KubernetesPage(_props: PluginPageProps) {
         body: { token: pendingAction.preview.token },
       })
       if (result.status !== "succeeded") {
-        setActionError(result.message || result.status)
+        setPendingAction(null)
+        setActionError(null)
+        setError(`${result.message || result.status} (${copy.auditRecorded}: ${result.audit_id})`)
         return
       }
       setPendingAction(null)
       setNotice(`${result.message} (${copy.auditRecorded}: ${result.audit_id})`)
       await Promise.all([loadClusterHeader(), loadTabData()])
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Action failed")
+      setPendingAction(null)
+      setActionError(null)
+      setError(err instanceof Error ? err.message : "Action failed")
     } finally {
       setActionExecuting(false)
     }
@@ -621,8 +634,14 @@ export function KubernetesPage(_props: PluginPageProps) {
 
       <section className="grid gap-4 md:grid-cols-2 lg:grid-cols-3" data-testid="k8s-nodes-grid">
         {(summary?.nodes ?? []).map((node) => {
-          const cpuPct = node.cpu_capacity_cores > 0 ? (node.cpu_usage_cores / node.cpu_capacity_cores) * 100 : 0
-          const memPct = node.mem_capacity_bytes > 0 ? (node.mem_usage_bytes / node.mem_capacity_bytes) * 100 : 0
+          const cpuPct =
+            node.cpu_usage_cores !== null && node.cpu_capacity_cores > 0
+              ? (node.cpu_usage_cores / node.cpu_capacity_cores) * 100
+              : null
+          const memPct =
+            node.mem_usage_bytes !== null && node.mem_capacity_bytes > 0
+              ? (node.mem_usage_bytes / node.mem_capacity_bytes) * 100
+              : null
           return (
             <Card key={node.name}>
               <CardContent className="space-y-3 py-4">
@@ -645,20 +664,30 @@ export function KubernetesPage(_props: PluginPageProps) {
                   <div className="flex justify-between tabular-nums text-muted">
                     <span>{copy.nodeCpu}</span>
                     <span>
-                      {node.cpu_usage_cores.toFixed(2)} / {node.cpu_capacity_cores.toFixed(1)} cores ({cpuPct.toFixed(0)}%)
+                      {node.cpu_usage_cores !== null && cpuPct !== null
+                        ? `${node.cpu_usage_cores.toFixed(2)} / ${node.cpu_capacity_cores.toFixed(1)} cores (${cpuPct.toFixed(0)}%)`
+                        : `${copy.noMetrics} / ${node.cpu_capacity_cores.toFixed(1)} cores`}
                     </span>
                   </div>
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-soft">
-                    <div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, cpuPct)}%` }} />
+                    <div
+                      className="h-full rounded-full bg-accent"
+                      style={{ width: `${cpuPct !== null ? Math.min(100, cpuPct) : 0}%` }}
+                    />
                   </div>
                   <div className="flex justify-between tabular-nums text-muted">
                     <span>{copy.nodeMem}</span>
                     <span>
-                      {formatGiB(node.mem_usage_bytes)} / {formatGiB(node.mem_capacity_bytes)} ({memPct.toFixed(0)}%)
+                      {node.mem_usage_bytes !== null && memPct !== null
+                        ? `${formatGiB(node.mem_usage_bytes)} / ${formatGiB(node.mem_capacity_bytes)} (${memPct.toFixed(0)}%)`
+                        : `${copy.noMetrics} / ${formatGiB(node.mem_capacity_bytes)}`}
                     </span>
                   </div>
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-soft">
-                    <div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, memPct)}%` }} />
+                    <div
+                      className="h-full rounded-full bg-accent"
+                      style={{ width: `${memPct !== null ? Math.min(100, memPct) : 0}%` }}
+                    />
                   </div>
                 </div>
               </CardContent>
@@ -767,8 +796,20 @@ export function KubernetesPage(_props: PluginPageProps) {
             emptyDescription={copy.emptyPodsDesc}
             data-testid="k8s-pods-table"
           />
-          {logsPod ? <PodLogsPanel pod={logsPod} onClose={() => setLogsPod(null)} /> : null}
-          {execPod ? <PodExecPanel pod={execPod} onClose={() => setExecPod(null)} /> : null}
+          {logsPod ? (
+            <PodLogsPanel
+              key={`logs-${logsPod.namespace}/${logsPod.name}`}
+              pod={logsPod}
+              onClose={() => setLogsPod(null)}
+            />
+          ) : null}
+          {execPod ? (
+            <PodExecPanel
+              key={`exec-${execPod.namespace}/${execPod.name}`}
+              pod={execPod}
+              onClose={() => setExecPod(null)}
+            />
+          ) : null}
         </div>
       ) : null}
 

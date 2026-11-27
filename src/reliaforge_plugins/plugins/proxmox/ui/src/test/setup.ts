@@ -91,11 +91,12 @@ const sdkModule = {
       createElement("button", { type: "button", onClick: onConfirm }, request.confirmButtonLabel ?? "Confirm"),
     )
   },
-  LogViewer: ({ lines = [], title }: { lines?: Array<{ id?: string; message: string }>; title?: string }) =>
+  LogViewer: ({ lines = [], title, error }: { lines?: Array<{ id?: string; message: string }>; title?: string; error?: string | null }) =>
     createElement(
       "section",
       { "data-testid": "log-viewer" },
       title ? createElement("h3", null, title) : null,
+      error ? createElement("p", { role: "alert" }, error) : null,
       lines.map((l, i) => createElement("div", { key: l.id ?? i }, l.message)),
     ),
   TerminalPane: ({ connection, title }: { connection: { wsUrl: string } | null; title?: string }) =>

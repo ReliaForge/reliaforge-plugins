@@ -11,9 +11,9 @@ export interface K8sNode {
   version: string
   roles: string[]
   internal_ip: string
-  cpu_usage_cores: number
+  cpu_usage_cores: number | null
   cpu_capacity_cores: number
-  mem_usage_bytes: number
+  mem_usage_bytes: number | null
   mem_capacity_bytes: number
 }
 

@@ -29,7 +29,7 @@ import {
   Terminal,
   X,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { RrdSparkline } from "./RrdSparkline"
 import { formatBytes, formatEpoch, formatUptime } from "./format"
 import { getProxmoxCopy } from "./i18n"
@@ -78,10 +78,14 @@ export function ProxmoxPage(_props: PluginPageProps) {
   const [tasks, setTasks] = useState<ProxmoxTask[]>([])
   const [syslog, setSyslog] = useState<ProxmoxSyslogResponse | null>(null)
   const [nodeLoading, setNodeLoading] = useState(false)
+  const [nodeErrors, setNodeErrors] = useState<
+    Partial<Record<"guests" | "storage" | "rrd" | "tasks" | "syslog", string>>
+  >({})
 
   const [selectedTask, setSelectedTask] = useState<ProxmoxTask | null>(null)
   const [taskLog, setTaskLog] = useState<ProxmoxTaskLogResponse | null>(null)
   const [taskLogLoading, setTaskLogLoading] = useState(false)
+  const [taskLogError, setTaskLogError] = useState<string | null>(null)
 
   const [terminalGuest, setTerminalGuest] = useState<ProxmoxGuest | null>(null)
   const [rrdGuest, setRrdGuest] = useState<ProxmoxGuest | null>(null)
@@ -90,6 +94,10 @@ export function ProxmoxPage(_props: PluginPageProps) {
   const [pendingAction, setPendingAction] = useState<PendingGuestAction | null>(null)
   const [actionExecuting, setActionExecuting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+
+  const nodeRequestIdRef = useRef(0)
+  const taskLogRequestIdRef = useRef(0)
+  const guestRrdRequestIdRef = useRef(0)
 
   const loadOverview = useCallback(async () => {
     setLoading(true)
@@ -111,26 +119,57 @@ export function ProxmoxPage(_props: PluginPageProps) {
   const loadNodeDetails = useCallback(
     async (node: string, tf: RrdTimeframe) => {
       if (!node) return
+      const reqId = ++nodeRequestIdRef.current
       setNodeLoading(true)
-      try {
-        const enc = encodeURIComponent(node)
-        const [guestsRes, storageRes, rrdRes, tasksRes, syslogRes] = await Promise.all([
-          apiFetch<ProxmoxGuestsResponse>(`/plugins/proxmox/nodes/${enc}/guests`),
-          apiFetch<ProxmoxStorageResponse>(`/plugins/proxmox/nodes/${enc}/storage`),
-          apiFetch<ProxmoxRrdResponse>(`/plugins/proxmox/nodes/${enc}/rrd?timeframe=${tf}`),
-          apiFetch<ProxmoxTasksResponse>(`/plugins/proxmox/nodes/${enc}/tasks?limit=50`),
-          apiFetch<ProxmoxSyslogResponse>(`/plugins/proxmox/nodes/${enc}/syslog?limit=200`),
-        ])
-        setGuests(guestsRes.guests)
-        setStorages(storageRes)
-        setNodeRrd(rrdRes)
-        setTasks(tasksRes.tasks)
-        setSyslog(syslogRes)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : copy.errorFallback)
-      } finally {
-        setNodeLoading(false)
+      setNodeErrors({})
+      const enc = encodeURIComponent(node)
+      const [guestsRes, storageRes, rrdRes, tasksRes, syslogRes] = await Promise.allSettled([
+        apiFetch<ProxmoxGuestsResponse>(`/plugins/proxmox/nodes/${enc}/guests`),
+        apiFetch<ProxmoxStorageResponse>(`/plugins/proxmox/nodes/${enc}/storage`),
+        apiFetch<ProxmoxRrdResponse>(`/plugins/proxmox/nodes/${enc}/rrd?timeframe=${tf}`),
+        apiFetch<ProxmoxTasksResponse>(`/plugins/proxmox/nodes/${enc}/tasks?limit=50`),
+        apiFetch<ProxmoxSyslogResponse>(`/plugins/proxmox/nodes/${enc}/syslog?limit=200`),
+      ])
+      if (reqId !== nodeRequestIdRef.current) return
+
+      const nextErrors: Partial<Record<"guests" | "storage" | "rrd" | "tasks" | "syslog", string>> = {}
+      if (guestsRes.status === "fulfilled") {
+        setGuests(guestsRes.value.guests)
+      } else {
+        setGuests([])
+        nextErrors.guests = guestsRes.reason instanceof Error ? guestsRes.reason.message : copy.errorFallback
       }
+
+      if (storageRes.status === "fulfilled") {
+        setStorages(storageRes.value)
+      } else {
+        setStorages(null)
+        nextErrors.storage = storageRes.reason instanceof Error ? storageRes.reason.message : copy.errorFallback
+      }
+
+      if (rrdRes.status === "fulfilled") {
+        setNodeRrd(rrdRes.value)
+      } else {
+        setNodeRrd(null)
+        nextErrors.rrd = rrdRes.reason instanceof Error ? rrdRes.reason.message : copy.errorFallback
+      }
+
+      if (tasksRes.status === "fulfilled") {
+        setTasks(tasksRes.value.tasks)
+      } else {
+        setTasks([])
+        nextErrors.tasks = tasksRes.reason instanceof Error ? tasksRes.reason.message : copy.errorFallback
+      }
+
+      if (syslogRes.status === "fulfilled") {
+        setSyslog(syslogRes.value)
+      } else {
+        setSyslog(null)
+        nextErrors.syslog = syslogRes.reason instanceof Error ? syslogRes.reason.message : copy.errorFallback
+      }
+
+      setNodeErrors(nextErrors)
+      setNodeLoading(false)
     },
     [copy.errorFallback],
   )
@@ -138,6 +177,16 @@ export function ProxmoxPage(_props: PluginPageProps) {
   useEffect(() => {
     void loadOverview()
   }, [loadOverview])
+
+  useEffect(() => {
+    // Clear node-scoped drawers when switching nodes.
+    setTerminalGuest(null)
+    setRrdGuest(null)
+    setGuestRrd(null)
+    setSelectedTask(null)
+    setTaskLog(null)
+    setTaskLogError(null)
+  }, [selectedNode])
 
   useEffect(() => {
     if (overview?.configured && selectedNode) {
@@ -148,17 +197,24 @@ export function ProxmoxPage(_props: PluginPageProps) {
   const inspectTask = useCallback(
     async (task: ProxmoxTask) => {
       if (!selectedNode) return
+      const reqId = ++taskLogRequestIdRef.current
       setSelectedTask(task)
+      setTaskLog(null)
+      setTaskLogError(null)
       setTaskLogLoading(true)
       try {
         const log = await apiFetch<ProxmoxTaskLogResponse>(
           `/plugins/proxmox/nodes/${encodeURIComponent(selectedNode)}/tasks/${encodeURIComponent(task.upid)}/log`,
         )
+        if (reqId !== taskLogRequestIdRef.current || log.upid !== task.upid) return
         setTaskLog(log)
       } catch (err) {
-        setError(err instanceof Error ? err.message : copy.errorFallback)
+        if (reqId !== taskLogRequestIdRef.current) return
+        setTaskLogError(err instanceof Error ? err.message : copy.errorFallback)
       } finally {
-        setTaskLogLoading(false)
+        if (reqId === taskLogRequestIdRef.current) {
+          setTaskLogLoading(false)
+        }
       }
     },
     [copy.errorFallback, selectedNode],
@@ -167,14 +223,17 @@ export function ProxmoxPage(_props: PluginPageProps) {
   const inspectGuestRrd = useCallback(
     async (guest: ProxmoxGuest) => {
       if (!selectedNode) return
+      const reqId = ++guestRrdRequestIdRef.current
       setRrdGuest(guest)
       setGuestRrd(null)
       try {
         const data = await apiFetch<ProxmoxRrdResponse>(
           `/plugins/proxmox/nodes/${encodeURIComponent(selectedNode)}/${guest.kind}/${guest.vmid}/rrd?timeframe=${timeframe}`,
         )
+        if (reqId !== guestRrdRequestIdRef.current) return
         setGuestRrd(data)
       } catch (err) {
+        if (reqId !== guestRrdRequestIdRef.current) return
         setError(err instanceof Error ? err.message : copy.errorFallback)
       }
     },
@@ -209,18 +268,31 @@ export function ProxmoxPage(_props: PluginPageProps) {
         { method: "POST", body: { token: pendingAction.preview.token } },
       )
       if (result.status !== "succeeded") {
-        setActionError(result.message || result.status)
+        setPendingAction(null)
+        setActionError(null)
+        setError(`${result.message || result.status} (${copy.auditRecorded}: ${result.audit_id})`)
         return
       }
       setPendingAction(null)
       setNotice(`${result.message} (${copy.auditRecorded}: ${result.audit_id})`)
       await Promise.all([loadOverview(), loadNodeDetails(selectedNode, timeframe)])
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Action failed")
+      setPendingAction(null)
+      setActionError(null)
+      setError(err instanceof Error ? err.message : "Action failed")
     } finally {
       setActionExecuting(false)
     }
   }, [copy.auditRecorded, loadNodeDetails, loadOverview, pendingAction, selectedNode, timeframe])
+
+  const terminalConnection = useMemo(() => {
+    if (!terminalGuest || !selectedNode) return null
+    return {
+      wsUrl: createWebSocketUrl(
+        `/plugins/proxmox/ws/nodes/${encodeURIComponent(selectedNode)}/lxc/${terminalGuest.vmid}/terminal`,
+      ),
+    }
+  }, [selectedNode, terminalGuest?.vmid])
 
   const filteredGuests = useMemo(() => {
     if (kindFilter === "all") return guests
@@ -650,10 +722,20 @@ export function ProxmoxPage(_props: PluginPageProps) {
             unit="KB/s"
           />
         </div>
+        {nodeErrors.rrd ? (
+          <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger-ink">
+            {nodeErrors.rrd}
+          </p>
+        ) : null}
       </section>
 
       <section className="space-y-3" data-testid="proxmox-storage-pools">
         <h2 className="text-sm font-semibold text-ink">{copy.storageHeading}</h2>
+        {nodeErrors.storage ? (
+          <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger-ink">
+            {nodeErrors.storage}
+          </p>
+        ) : null}
         {(storages?.storages ?? []).length === 0 ? (
           <p className="rounded-lg border border-line bg-panel px-4 py-6 text-center text-xs text-muted">
             {copy.storageEmpty}
@@ -749,22 +831,34 @@ export function ProxmoxPage(_props: PluginPageProps) {
       </div>
 
       {tab === "guests" ? (
-        <DataTable
-          columns={guestColumns}
-          rows={filteredGuests}
-          rowKey={(row) => `${row.kind}-${row.vmid}`}
-          searchable
-          searchPlaceholder={copy.searchGuests}
-          loading={nodeLoading}
-          emptyTitle={copy.emptyGuestsTitle}
-          emptyDescription={copy.emptyGuestsDesc}
-          initialSortColumnId="vmid"
-          data-testid="proxmox-guests-table"
-        />
+        <div className="space-y-3">
+          {nodeErrors.guests ? (
+            <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger-ink">
+              {nodeErrors.guests}
+            </p>
+          ) : null}
+          <DataTable
+            columns={guestColumns}
+            rows={filteredGuests}
+            rowKey={(row) => `${row.kind}-${row.vmid}`}
+            searchable
+            searchPlaceholder={copy.searchGuests}
+            loading={nodeLoading}
+            emptyTitle={copy.emptyGuestsTitle}
+            emptyDescription={copy.emptyGuestsDesc}
+            initialSortColumnId="vmid"
+            data-testid="proxmox-guests-table"
+          />
+        </div>
       ) : null}
 
       {tab === "tasks" ? (
         <div className="space-y-4">
+          {nodeErrors.tasks ? (
+            <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger-ink">
+              {nodeErrors.tasks}
+            </p>
+          ) : null}
           <DataTable
             columns={taskColumns}
             rows={tasks}
@@ -795,6 +889,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
                   title={taskLog ? `${taskLog.state} · ${taskLog.exitstatus}` : copy.taskLogLoading}
                   lines={taskLogLines}
                   loading={taskLogLoading}
+                  error={taskLogError}
                   downloadFileName={`pve-task-${selectedTask.type}.log`}
                 />
               </CardContent>
@@ -808,6 +903,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
           title={`${copy.syslogTitle} · ${selectedNode}`}
           lines={syslogLines}
           loading={nodeLoading}
+          error={nodeErrors.syslog ?? null}
           emptyMessage={copy.syslogEmpty}
           downloadFileName={`${selectedNode}-syslog.log`}
         />
@@ -849,7 +945,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
         </Card>
       ) : null}
 
-      {terminalGuest && selectedNode ? (
+      {terminalGuest && selectedNode && terminalConnection ? (
         <Card data-testid="proxmox-lxc-terminal-panel">
           <CardHeader className="flex flex-row items-center justify-between space-y-0">
             <h3 className="text-sm font-semibold text-ink">
@@ -863,11 +959,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
           <CardContent>
             <TerminalPane
               title={`${selectedNode} · LXC ${terminalGuest.vmid}`}
-              connection={{
-                wsUrl: createWebSocketUrl(
-                  `/plugins/proxmox/ws/nodes/${encodeURIComponent(selectedNode)}/lxc/${terminalGuest.vmid}/terminal`,
-                ),
-              }}
+              connection={terminalConnection}
             />
           </CardContent>
         </Card>

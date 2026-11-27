@@ -113,7 +113,20 @@ describe("observability plugin UI", () => {
     expect(await screen.findByTestId("alerts-table")).toHaveTextContent("KubePodCrashLooping")
 
     fireEvent.click(screen.getByText("Silence"))
+    fireEvent.click(screen.getByText("Add matcher"))
+    fireEvent.change(screen.getByLabelText("Label 3"), { target: { value: "severity" } })
+    fireEvent.click(screen.getByText("Preview Silence"))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Every non-empty matcher row")
+
+    fireEvent.change(screen.getByLabelText("Value 3"), { target: { value: "warning" } })
     fireEvent.click(screen.getByText("Preview Silence"))
     expect(await screen.findByRole("dialog")).toHaveTextContent("Create 60m silence")
+
+    const beforeRefreshCalls = apiFetch.mock.calls.filter(([p]) => String(p) === "/plugins/observability/alerts").length
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }))
+    await screen.findByTestId("alerts-table")
+    const afterRefreshCalls = apiFetch.mock.calls.filter(([p]) => String(p) === "/plugins/observability/alerts").length
+    expect(afterRefreshCalls - beforeRefreshCalls).toBe(1)
   })
 })

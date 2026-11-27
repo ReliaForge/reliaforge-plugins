@@ -12,7 +12,7 @@ import {
   type PluginPageProps,
 } from "@reliaforge/plugin-sdk"
 import { ExternalLink, GitBranch, Layers, RefreshCw, RotateCw, X } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { getArgocdCopy } from "./i18n"
 import type {
   ActionExecuteResponse,
@@ -61,6 +61,15 @@ export function ArgoCdPage(_props: PluginPageProps) {
   const [dialogState, setDialogState] = useState<PendingDialogState | null>(null)
   const [executePending, setExecutePending] = useState(false)
   const [executeError, setExecuteError] = useState<string | null>(null)
+  const detailRequestIdRef = useRef(0)
+
+  const closeDetail = useCallback(() => {
+    detailRequestIdRef.current += 1
+    setSelectedAppName(null)
+    setAppDetail(null)
+    setDetailError(null)
+    setDetailLoading(false)
+  }, [])
 
   const loadApplications = useCallback(async () => {
     setLoading(true)
@@ -76,18 +85,24 @@ export function ArgoCdPage(_props: PluginPageProps) {
   }, [copy.errorFallback])
 
   const loadDetail = useCallback(async (name: string) => {
+    const reqId = ++detailRequestIdRef.current
     setSelectedAppName(name)
+    setAppDetail(null)
     setDetailLoading(true)
     setDetailError(null)
     try {
       const payload = await apiFetch<ArgoApplicationDetailResponse>(
         `/plugins/gitops_argocd/applications/${encodeURIComponent(name)}`,
       )
+      if (reqId !== detailRequestIdRef.current || payload.name !== name) return
       setAppDetail(payload)
     } catch (err) {
+      if (reqId !== detailRequestIdRef.current) return
       setDetailError(err instanceof Error ? err.message : copy.treeError)
     } finally {
-      setDetailLoading(false)
+      if (reqId === detailRequestIdRef.current) {
+        setDetailLoading(false)
+      }
     }
   }, [copy.treeError])
 
@@ -99,12 +114,12 @@ export function ArgoCdPage(_props: PluginPageProps) {
     if (!selectedAppName) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !dialogState) {
-        setSelectedAppName(null)
+        closeDetail()
       }
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [dialogState, selectedAppName])
+  }, [closeDetail, dialogState, selectedAppName])
 
   const triggerPreview = useCallback(
     async (appName: string, action: ArgoAction) => {
@@ -137,7 +152,9 @@ export function ArgoCdPage(_props: PluginPageProps) {
         { method: "POST", body: { token: dialogState.preview.token } },
       )
       if (result.status !== "succeeded") {
-        setExecuteError(result.message || result.status)
+        setDialogState(null)
+        setExecuteError(null)
+        setError(`${result.message || result.status} (${copy.auditRecorded}: ${result.audit_id})`)
         return
       }
       const targetName = dialogState.appName
@@ -148,7 +165,9 @@ export function ArgoCdPage(_props: PluginPageProps) {
         await loadDetail(targetName)
       }
     } catch (err) {
-      setExecuteError(err instanceof Error ? err.message : "Action execution failed")
+      setDialogState(null)
+      setExecuteError(null)
+      setError(err instanceof Error ? err.message : "Action execution failed")
     } finally {
       setExecutePending(false)
     }
@@ -225,7 +244,7 @@ export function ArgoCdPage(_props: PluginPageProps) {
           <div className="flex flex-wrap gap-1">
             {row.self_heal ? <Badge tone="success">{copy.selfHeal}</Badge> : null}
             {row.prune ? <Badge tone="warning">{copy.prune}</Badge> : null}
-            {!row.self_heal && !row.prune ? <Badge tone="neutral">{copy.manual}</Badge> : null}
+            {!row.self_heal && !row.prune ? <span className="text-xs text-muted">—</span> : null}
           </div>
         ),
       },
@@ -441,7 +460,7 @@ export function ArgoCdPage(_props: PluginPageProps) {
         <div
           className="fixed inset-0 z-40 flex justify-end bg-inverse/55"
           role="presentation"
-          onClick={() => setSelectedAppName(null)}
+          onClick={closeDetail}
         >
           <aside
             role="dialog"
@@ -463,7 +482,7 @@ export function ArgoCdPage(_props: PluginPageProps) {
                   <RotateCw className={`h-3.5 w-3.5 ${detailLoading ? "animate-spin" : ""}`} aria-hidden="true" />
                   {copy.refreshList}
                 </Button>
-                <Button type="button" variant="ghost" size="small" onClick={() => setSelectedAppName(null)}>
+                <Button type="button" variant="ghost" size="small" autoFocus onClick={closeDetail}>
                   <X className="h-4 w-4" aria-hidden="true" />
                   {copy.close}
                 </Button>

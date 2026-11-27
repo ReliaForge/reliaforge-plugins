@@ -166,4 +166,64 @@ describe("proxmox plugin UI", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Syslog" }))
     expect(await screen.findByTestId("log-viewer")).toHaveTextContent("Started PVE")
   })
+
+  it("isolates partial node endpoint errors and resets terminal on node switch", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/plugins/proxmox/overview") {
+        return {
+          configured: true,
+          read_only: true,
+          console_web_url: "",
+          nodes: [
+            { node: "pve-01", status: "online", cpu_ratio: 0.1, max_cpu: 8, mem_used_bytes: 1000, mem_total_bytes: 2000, uptime_seconds: 100, pve_version: "9.1.1" },
+            { node: "pve-02", status: "online", cpu_ratio: 0.2, max_cpu: 8, mem_used_bytes: 1000, mem_total_bytes: 2000, uptime_seconds: 200, pve_version: "9.1.1" },
+          ],
+          counts: { vms_running: 0, vms_total: 0, lxcs_running: 1, lxcs_total: 1 },
+        }
+      }
+      if (path.endsWith("/guests")) {
+        return {
+          node: "pve-01",
+          guests: [
+            {
+              vmid: 105,
+              kind: "lxc",
+              name: "edge-ct",
+              status: "running",
+              cpu_ratio: 0.02,
+              cpus: 2,
+              mem_used_bytes: 100,
+              mem_total_bytes: 200,
+              disk_used_bytes: 100,
+              disk_total_bytes: 200,
+              uptime_seconds: 100,
+              tags: [],
+              allowed_actions: [],
+              terminal_available: true,
+              console_url: "",
+            },
+          ],
+        }
+      }
+      if (path.endsWith("/storage")) return { node: "pve-01", storages: [] }
+      if (path.includes("/rrd")) return { timeframe: "hour", points: [] }
+      if (path.includes("/tasks")) return { node: "pve-01", tasks: [] }
+      if (path.includes("/syslog")) throw new Error("Syslog forbidden (403)")
+      throw new Error(`Unexpected path: ${path}`)
+    })
+    resetTestSdk({ apiFetch })
+
+    const Page = plugin.routes![0].element
+    render(<Page pluginId="proxmox" />)
+
+    expect(await screen.findByTestId("proxmox-guests-table")).toHaveTextContent("edge-ct")
+    fireEvent.click(screen.getByText("Terminal"))
+    expect(await screen.findByTestId("terminal-pane")).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: /pve-02/i }))
+    expect(screen.queryByTestId("terminal-pane")).toBeNull()
+
+    fireEvent.click(screen.getByRole("tab", { name: "Syslog" }))
+    expect(await screen.findByTestId("log-viewer")).toHaveTextContent("Syslog forbidden (403)")
+  })
 })

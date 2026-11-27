@@ -14,7 +14,7 @@ import {
   type PluginPageProps,
 } from "@reliaforge/plugin-sdk"
 import { AlertTriangle, CheckCircle2, Database, RefreshCw, ShieldAlert, X } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { getAuditCopy } from "./i18n"
 import type {
   AuditEntriesResponse,
@@ -87,8 +87,17 @@ export function AuditPage(_props: PluginPageProps) {
 
   const [selectedEntry, setSelectedEntry] = useState<AuditEntry | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
+  const listRequestIdRef = useRef(0)
+  const detailRequestIdRef = useRef(0)
+
+  const closeDetail = useCallback(() => {
+    detailRequestIdRef.current += 1
+    setSelectedEntry(null)
+    setDetailLoading(false)
+  }, [])
 
   const loadAudit = useCallback(async () => {
+    const reqId = ++listRequestIdRef.current
     setLoading(true)
     setError(null)
     try {
@@ -96,12 +105,16 @@ export function AuditPage(_props: PluginPageProps) {
         apiFetch<AuditSummaryResponse>("/plugins/ops_audit/summary"),
         apiFetch<AuditEntriesResponse>(buildEntriesPath(filters, offset)),
       ])
+      if (reqId !== listRequestIdRef.current) return
       setSummary(summaryPayload)
       setEntriesData(entriesPayload)
     } catch (err) {
+      if (reqId !== listRequestIdRef.current) return
       setError(err instanceof Error ? err.message : copy.errorFallback)
     } finally {
-      setLoading(false)
+      if (reqId === listRequestIdRef.current) {
+        setLoading(false)
+      }
     }
   }, [copy.errorFallback, filters, offset])
 
@@ -112,22 +125,26 @@ export function AuditPage(_props: PluginPageProps) {
   useEffect(() => {
     if (!selectedEntry) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSelectedEntry(null)
+      if (event.key === "Escape") closeDetail()
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [selectedEntry])
+  }, [closeDetail, selectedEntry])
 
   const inspectEntry = useCallback(async (entry: AuditEntry) => {
+    const reqId = ++detailRequestIdRef.current
     setSelectedEntry(entry)
     setDetailLoading(true)
     try {
       const detail = await apiFetch<AuditEntry>(`/plugins/ops_audit/entries/${encodeURIComponent(entry.id)}`)
+      if (reqId !== detailRequestIdRef.current) return
       setSelectedEntry(detail)
     } catch {
       // Keep row snapshot if detail refresh fails.
     } finally {
-      setDetailLoading(false)
+      if (reqId === detailRequestIdRef.current) {
+        setDetailLoading(false)
+      }
     }
   }, [])
 
@@ -466,7 +483,7 @@ export function AuditPage(_props: PluginPageProps) {
               <p className="font-mono text-[11px] text-muted">{selectedEntry.id}</p>
               <h2 className="mt-0.5 text-sm font-semibold text-ink">{copy.detailTitle}</h2>
             </div>
-            <Button type="button" variant="ghost" size="small" onClick={() => setSelectedEntry(null)} aria-label={copy.detailClose}>
+            <Button type="button" variant="ghost" size="small" onClick={closeDetail} aria-label={copy.detailClose}>
               <X className="h-4 w-4" aria-hidden="true" />
               {copy.detailClose}
             </Button>

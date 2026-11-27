@@ -81,10 +81,13 @@ describe("infra_overview plugin UI", () => {
 
     expect(await screen.findByTestId("infra-providers")).toHaveTextContent("proxmox")
     expect(screen.getByTestId("infra-topology")).toHaveTextContent("cluster-01")
-    expect(screen.getByTestId("infra-summary-tiles")).toHaveTextContent("连接器未就绪或已降级")
+    expect(screen.getByTestId("infra-summary-tiles")).toHaveTextContent("不可用")
     expect(screen.getByTestId("infra-catalog")).toHaveTextContent("Finance")
 
-    const k8sLink = screen.getByText(/k3s节点: node-01/).closest("a")
+    const obsProviderLabel = screen.getByText("observability")
+    expect(obsProviderLabel.closest("a")).toBeNull()
+
+    const k8sLink = screen.getByText(/K8s 节点: node-01/).closest("a")
     expect(k8sLink).toHaveAttribute("href", "/zh/p/kubernetes")
 
     fireEvent.click(screen.getByRole("button", { name: "Apps" }))

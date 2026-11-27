@@ -41,7 +41,7 @@ export const observabilityCopy = {
     seriesMax: "Max",
     readOnlyBadge: "Read-only",
     alertsHeading: "Active Alerts",
-    silencesHeading: "Active & Pending Silences",
+    silencesHeading: "Silences",
     createSilenceHeading: "Create Silence",
     noAlertsTitle: "No firing alerts",
     noAlertsDesc: "Alertmanager reports zero active alerts.",
@@ -77,6 +77,7 @@ export const observabilityCopy = {
     auditRecorded: "Audit ID",
     close: "Close",
     validationNeedMatcher: "At least one non-empty matcher name and value is required.",
+    validationIncompleteMatcher: "Every non-empty matcher row must include both a label name and value.",
   },
   zh: {
     eyebrow: "可观测性 · 遥测中心",
@@ -154,6 +155,7 @@ export const observabilityCopy = {
     auditRecorded: "审计编号",
     close: "关闭",
     validationNeedMatcher: "请至少填写一条完整的标签名与匹配值。",
+    validationIncompleteMatcher: "每条非空匹配器都必须同时填写标签名和匹配值，请补全或移除半成品行。",
   },
 } as const
 

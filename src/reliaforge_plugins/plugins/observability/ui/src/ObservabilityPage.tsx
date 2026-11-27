@@ -183,41 +183,51 @@ export function ObservabilityPage(_props: PluginPageProps) {
     }
   }, [copy.errorFallback])
 
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (bootstrapTabs = true) => {
     setStatusLoading(true)
     setStatusError(null)
     try {
       const payload = await apiFetch<ObservabilityStatusResponse>("/plugins/observability/status")
       setStatus(payload)
-      if (payload.loki.configured) {
-        void loadLokiLabels()
-        void runLogQuery()
+      if (bootstrapTabs) {
+        if (payload.loki.configured) {
+          void loadLokiLabels()
+          void runLogQuery()
+        }
+        if (payload.prometheus.configured) {
+          void loadMetrics()
+        }
+        if (payload.alertmanager.configured) {
+          void loadAlerts()
+        }
       }
-      if (payload.prometheus.configured) {
-        void loadMetrics()
-      }
-      if (payload.alertmanager.configured) {
-        void loadAlerts()
-      }
+      return payload
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : copy.errorFallback)
+      return null
     } finally {
       setStatusLoading(false)
     }
   }, [copy.errorFallback, loadAlerts, loadLokiLabels, loadMetrics, runLogQuery])
 
   useEffect(() => {
-    void loadStatus()
+    void loadStatus(true)
     // Initial status bootstrap only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const handleRefreshTab = useCallback(() => {
-    void loadStatus()
-    if (tab === "logs" && status?.loki.configured) void runLogQuery()
-    if (tab === "metrics" && status?.prometheus.configured) void loadMetrics()
-    if (tab === "alerts" && status?.alertmanager.configured) void loadAlerts()
-  }, [loadAlerts, loadMetrics, loadStatus, runLogQuery, status, tab])
+  const handleRefreshTab = useCallback(async () => {
+    const latest = await loadStatus(false)
+    const activeStatus = latest ?? status
+    if (tab === "logs" && activeStatus?.loki.configured) {
+      void loadLokiLabels()
+      void runLogQuery()
+    } else if (tab === "metrics" && activeStatus?.prometheus.configured) {
+      void loadMetrics()
+    } else if (tab === "alerts" && activeStatus?.alertmanager.configured) {
+      void loadAlerts()
+    }
+  }, [loadAlerts, loadLokiLabels, loadMetrics, loadStatus, runLogQuery, status, tab])
 
   const prefillSilenceFromAlert = useCallback((alert: AlertItem) => {
     const nextMatchers: SilenceMatcher[] = [
@@ -232,7 +242,16 @@ export function ObservabilityPage(_props: PluginPageProps) {
   }, [])
 
   const previewCreateSilence = useCallback(async () => {
-    const cleaned = matchers.filter((m) => m.name.trim() && m.value.trim())
+    const hasIncompleteRow = matchers.some((m) => {
+      const hasName = m.name.trim().length > 0
+      const hasValue = m.value.trim().length > 0
+      return hasName !== hasValue
+    })
+    if (hasIncompleteRow) {
+      setFormError(copy.validationIncompleteMatcher)
+      return
+    }
+    const cleaned = matchers.filter((m) => m.name.trim().length > 0 && m.value.trim().length > 0)
     if (cleaned.length === 0) {
       setFormError(copy.validationNeedMatcher)
       return
@@ -260,7 +279,7 @@ export function ObservabilityPage(_props: PluginPageProps) {
     } catch (err) {
       setFormError(err instanceof Error ? err.message : copy.errorFallback)
     }
-  }, [comment, copy.confirmSilenceTitle, copy.errorFallback, copy.validationNeedMatcher, durationMinutes, matchers])
+  }, [comment, copy.confirmSilenceTitle, copy.errorFallback, copy.validationIncompleteMatcher, copy.validationNeedMatcher, durationMinutes, matchers])
 
   const previewExpireSilence = useCallback(
     async (silenceId: string) => {
@@ -293,14 +312,18 @@ export function ObservabilityPage(_props: PluginPageProps) {
         body: { token: pendingAction.preview.token },
       })
       if (result.status !== "succeeded") {
-        setActionError(result.message || result.status)
+        setPendingAction(null)
+        setActionError(null)
+        setAlertsError(`${result.message || result.status} (${copy.auditRecorded}: ${result.audit_id})`)
         return
       }
       setPendingAction(null)
       setNotice(`${result.message} (${copy.auditRecorded}: ${result.audit_id})`)
       await loadAlerts()
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Operation failed")
+      setPendingAction(null)
+      setActionError(null)
+      setAlertsError(err instanceof Error ? err.message : "Operation failed")
     } finally {
       setActionExecuting(false)
     }
@@ -449,7 +472,14 @@ export function ObservabilityPage(_props: PluginPageProps) {
   }
 
   if (statusError && !status) {
-    return <StatePanel kind="error" title={copy.errorTitle} description={statusError} onRetry={loadStatus} />
+    return (
+      <StatePanel
+        kind="error"
+        title={copy.errorTitle}
+        description={statusError}
+        onRetry={() => loadStatus(true).then(() => undefined)}
+      />
+    )
   }
 
   const backends: Array<{ name: string; health: BackendHealth }> = [
@@ -493,13 +523,19 @@ export function ObservabilityPage(_props: PluginPageProps) {
                 {link.label}
               </a>
             ))}
-            <Button variant="secondary" onClick={handleRefreshTab}>
+            <Button variant="secondary" onClick={() => void handleRefreshTab()}>
               <RefreshCw className="h-4 w-4" aria-hidden="true" />
               {copy.refresh}
             </Button>
           </div>
         }
       />
+
+      {statusError ? (
+        <div role="alert" data-testid="observability-status-error" className="rounded-lg border border-danger-ink/20 bg-danger-soft px-4 py-3 text-xs text-danger-ink">
+          {statusError}
+        </div>
+      ) : null}
 
       {notice ? (
         <div role="status" className="flex items-center justify-between rounded-lg border border-success-ink/20 bg-success-soft px-4 py-2.5 text-xs text-success-ink">

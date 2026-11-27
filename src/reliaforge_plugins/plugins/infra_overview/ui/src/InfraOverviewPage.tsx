@@ -85,6 +85,11 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
 
   if (!snapshot) return null
 
+  const providerStatuses = new Map(snapshot.providers.map((p) => [p.id, p.status]))
+  const k8sAvailable = snapshot.kubernetes !== null && providerStatuses.get("kubernetes") !== "unavailable"
+  const argocdAvailable = snapshot.argocd !== null && providerStatuses.get("gitops_argocd") !== "unavailable"
+  const alertsAvailable = snapshot.alerts !== null && providerStatuses.get("observability") !== "unavailable"
+
   return (
     <div className="space-y-4" data-testid="infra-health-widget">
       <div className="flex flex-wrap items-center gap-2">
@@ -107,7 +112,7 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
             <span>{copy.k8sTile}</span>
           </div>
           <p className="mt-1.5 text-sm font-semibold tabular-nums text-ink">
-            {snapshot.kubernetes
+            {k8sAvailable && snapshot.kubernetes
               ? copy.k8sDetail
                   .replace("{nr}", String(snapshot.kubernetes.nodes_ready))
                   .replace("{nt}", String(snapshot.kubernetes.nodes_total))
@@ -124,7 +129,7 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
             <span>{copy.argocdTile}</span>
           </div>
           <p className="mt-1.5 text-sm font-semibold tabular-nums text-ink">
-            {snapshot.argocd
+            {argocdAvailable && snapshot.argocd
               ? copy.argocdDetail
                   .replace("{synced}", String(snapshot.argocd.synced))
                   .replace("{healthy}", String(snapshot.argocd.healthy))
@@ -139,7 +144,7 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
             <span>{copy.alertsTile}</span>
           </div>
           <p className="mt-1.5 text-sm font-semibold tabular-nums text-ink">
-            {snapshot.alerts
+            {alertsAvailable && snapshot.alerts
               ? copy.alertsDetail
                   .replace("{firing}", String(snapshot.alerts.firing))
                   .replace("{silenced}", String(snapshot.alerts.silenced))
@@ -221,6 +226,11 @@ export function InfraOverviewPage(_props: PluginPageProps) {
 
   if (!snapshot) return null
 
+  const providerStatuses = new Map(snapshot.providers.map((p) => [p.id, p.status]))
+  const k8sAvailable = snapshot.kubernetes !== null && providerStatuses.get("kubernetes") !== "unavailable"
+  const argocdAvailable = snapshot.argocd !== null && providerStatuses.get("gitops_argocd") !== "unavailable"
+  const alertsAvailable = snapshot.alerts !== null && providerStatuses.get("observability") !== "unavailable"
+
   return (
     <div className="space-y-8">
       <PageHeader
@@ -274,8 +284,13 @@ export function InfraOverviewPage(_props: PluginPageProps) {
         </h2>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {snapshot.providers.map((provider) => {
+            const isAvailable = provider.status !== "unavailable"
             const inner = (
-              <div className="flex items-start justify-between gap-2 rounded-lg border border-line bg-panel p-3.5 transition-colors hover:bg-neutral-soft/40">
+              <div
+                className={`flex items-start justify-between gap-2 rounded-lg border border-line bg-panel p-3.5 ${
+                  isAvailable ? "transition-colors hover:bg-neutral-soft/40" : "opacity-75"
+                }`}
+              >
                 <div className="min-w-0">
                   <p className="font-mono text-xs font-semibold text-ink">{provider.id}</p>
                   <p className="mt-1 truncate text-xs text-muted">{provider.summary}</p>
@@ -283,7 +298,7 @@ export function InfraOverviewPage(_props: PluginPageProps) {
                 <Badge tone={statusTone(provider.status)}>{provider.status}</Badge>
               </div>
             )
-            return WORKSPACE_PLUGINS.has(provider.id) ? (
+            return isAvailable && WORKSPACE_PLUGINS.has(provider.id) ? (
               <PluginLink key={provider.id} pluginId={provider.id} to="" className="block">
                 {inner}
               </PluginLink>
@@ -298,12 +313,14 @@ export function InfraOverviewPage(_props: PluginPageProps) {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <span className="text-xs font-semibold text-muted">{copy.k8sTile}</span>
-            <PluginLink pluginId="kubernetes" to="" className="text-xs font-semibold text-accent hover:underline">
-              →
-            </PluginLink>
+            {k8sAvailable ? (
+              <PluginLink pluginId="kubernetes" to="" className="text-xs font-semibold text-accent hover:underline">
+                →
+              </PluginLink>
+            ) : null}
           </CardHeader>
           <CardContent className="pt-3">
-            {snapshot.kubernetes ? (
+            {k8sAvailable && snapshot.kubernetes ? (
               <div className="space-y-1">
                 <p className="text-2xl font-semibold tabular-nums text-ink">
                   {snapshot.kubernetes.pods_running} / {snapshot.kubernetes.pods_total}
@@ -326,12 +343,14 @@ export function InfraOverviewPage(_props: PluginPageProps) {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <span className="text-xs font-semibold text-muted">{copy.argocdTile}</span>
-            <PluginLink pluginId="gitops_argocd" to="" className="text-xs font-semibold text-accent hover:underline">
-              →
-            </PluginLink>
+            {argocdAvailable ? (
+              <PluginLink pluginId="gitops_argocd" to="" className="text-xs font-semibold text-accent hover:underline">
+                →
+              </PluginLink>
+            ) : null}
           </CardHeader>
           <CardContent className="pt-3">
-            {snapshot.argocd ? (
+            {argocdAvailable && snapshot.argocd ? (
               <div className="space-y-1">
                 <p className="text-2xl font-semibold tabular-nums text-ink">
                   {snapshot.argocd.synced} / {snapshot.argocd.total}
@@ -352,12 +371,14 @@ export function InfraOverviewPage(_props: PluginPageProps) {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <span className="text-xs font-semibold text-muted">{copy.alertsTile}</span>
-            <PluginLink pluginId="observability" to="" className="text-xs font-semibold text-accent hover:underline">
-              →
-            </PluginLink>
+            {alertsAvailable ? (
+              <PluginLink pluginId="observability" to="" className="text-xs font-semibold text-accent hover:underline">
+                →
+              </PluginLink>
+            ) : null}
           </CardHeader>
           <CardContent className="pt-3">
-            {snapshot.alerts ? (
+            {alertsAvailable && snapshot.alerts ? (
               <div className="space-y-1">
                 <p className={`text-2xl font-semibold tabular-nums ${snapshot.alerts.firing > 0 ? "text-danger-ink" : "text-ink"}`}>
                   {snapshot.alerts.firing}
