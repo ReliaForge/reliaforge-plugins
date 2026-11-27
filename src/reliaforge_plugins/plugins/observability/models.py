@@ -106,7 +106,7 @@ class MetricsSummaryResponse(BaseModel):
 
 
 class SilenceMatcher(BaseModel):
-    """Alertmanager silence label matcher."""
+    """Alertmanager silence label matcher for write requests."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -120,6 +120,17 @@ class SilenceMatcher(BaseModel):
         if not value.strip():
             raise ValueError("matcher value must not be blank")
         return value
+
+
+class ReadSilenceMatcher(BaseModel):
+    """Alertmanager silence matcher returned when reading existing silences."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    value: str = ""
+    is_regex: bool = False
+    is_equal: bool = True
 
 
 class AlertItem(BaseModel):
@@ -148,7 +159,7 @@ class SilenceItem(BaseModel):
     starts_at: str
     ends_at: str
     state: str
-    matchers: list[SilenceMatcher]
+    matchers: list[ReadSilenceMatcher]
 
 
 class AlertsResponse(BaseModel):

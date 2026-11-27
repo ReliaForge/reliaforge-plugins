@@ -297,8 +297,18 @@ def test_infra_overview_with_all_providers_and_optional_stop(
                     200,
                     json=[
                         {"fingerprint": "fp-1", "status": {"state": "active"}},
-                        {"fingerprint": "fp-2", "status": {"state": "suppressed"}},
-                        {"fingerprint": "fp-3", "status": {"state": "suppressed"}},
+                        {
+                            "fingerprint": "fp-2",
+                            "status": {"state": "suppressed", "silencedBy": ["sil-001"]},
+                        },
+                        {
+                            "fingerprint": "fp-3",
+                            "status": {"state": "suppressed", "silencedBy": ["sil-002"]},
+                        },
+                        {
+                            "fingerprint": "fp-4",
+                            "status": {"state": "suppressed", "inhibitedBy": ["fp-1"]},
+                        },
                     ],
                 )
             if request.url.path == "/api/v2/silences":
@@ -509,6 +519,14 @@ async def test_infra_overview_handles_unconfigured_degraded_and_interface_errors
                 ),
             ]
 
+    class _UnconfiguredObs:
+        async def get_alert_counts(self) -> dict[str, Any]:
+            return {"configured": False, "firing": 0, "silenced": 0}
+
+    class _UnconfiguredArgo:
+        async def get_summary(self) -> dict[str, Any]:
+            return {"configured": False, "total": 0, "synced": 0, "healthy": 0}
+
     manifest = PluginManifest.model_validate(
         json.loads((PLUGINS_ROOT / "infra_overview" / "manifest.json").read_text(encoding="utf-8"))
     )
@@ -517,6 +535,8 @@ async def test_infra_overview_handles_unconfigured_degraded_and_interface_errors
     services = ServiceContainer()
     services.register("proxmox.inventory", "proxmox", _BadProxmox())
     services.register("kubernetes.inventory", "kubernetes", _UnconfiguredK8s())
+    services.register("observability.alerts", "observability", _UnconfiguredObs())
+    services.register("argocd.applications", "gitops_argocd", _UnconfiguredArgo())
     services.register("ops_audit.recorder", "ops_audit", _MixedAudit())
     ctx = PluginContext(
         "infra_overview",
@@ -534,7 +554,11 @@ async def test_infra_overview_handles_unconfigured_degraded_and_interface_errors
     providers = {p.id: p for p in snapshot.providers}
     assert providers["proxmox"].status == "degraded"
     assert providers["proxmox"].summary == "Interface error"
-    assert providers["kubernetes"].status == "degraded"
+    assert providers["kubernetes"].status == "unavailable"
     assert providers["kubernetes"].summary == "Not configured"
+    assert providers["observability"].status == "unavailable"
+    assert providers["observability"].summary == "Not configured"
+    assert providers["gitops_argocd"].status == "unavailable"
+    assert providers["gitops_argocd"].summary == "Not configured"
     assert [entry.status for entry in snapshot.recent_audit] == ["blocked", "failed"]
     await plugin.stop()

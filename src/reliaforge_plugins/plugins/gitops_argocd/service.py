@@ -86,7 +86,8 @@ def _parse_application(
     web_base_url: str,
     allow_actions: set[str],
     read_only: bool,
-) -> tuple[ArgoApplication, list[ArgoResource]]:
+    app_namespace: str,
+) -> tuple[ArgoApplication, list[ArgoResource], str]:
     root = _as_dict(raw)
     metadata = _as_dict(root.get("metadata"))
     spec = _as_dict(root.get("spec"))
@@ -100,11 +101,16 @@ def _parse_application(
     sync_result = _as_dict(op_state.get("syncResult"))
 
     name = str(metadata.get("name") or "")
+    raw_ns = metadata.get("namespace")
+    meta_namespace = raw_ns.strip() if isinstance(raw_ns, str) else ""
+    namespace_ok = not meta_namespace or meta_namespace == app_namespace
     resources = _parse_resources(status_block.get("resources"))
-    out_of_sync_count = sum(1 for res in resources if res.status != "Synced")
+    out_of_sync_count = sum(1 for res in resources if res.status == "OutOfSync")
     revision = str(sync_block.get("revision") or sync_result.get("revision") or "")
     web_url = f"{web_base_url}/applications/{quote(name, safe='')}" if web_base_url and name else ""
-    allowed = list(_ALL_ACTIONS) if (not read_only and name in allow_actions) else []
+    allowed = (
+        list(_ALL_ACTIONS) if (not read_only and namespace_ok and name in allow_actions) else []
+    )
 
     app = ArgoApplication(
         name=name,
@@ -119,7 +125,7 @@ def _parse_application(
         web_url=web_url,
         allowed_actions=allowed,
     )
-    return app, resources
+    return app, resources, meta_namespace
 
 
 class ArgoCdService:
@@ -134,6 +140,7 @@ class ArgoCdService:
         self._healthy = False
         self._last_app_count = 0
         self._allowed_apps = frozenset(settings.allowed_action_apps)
+        self._cross_namespace_apps: set[str] = set()
 
     @property
     def is_configured(self) -> bool:
@@ -184,6 +191,7 @@ class ArgoCdService:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+        self._cross_namespace_apps.clear()
         self._healthy = False
 
     def health_snapshot(self) -> PluginHealth:
@@ -211,13 +219,13 @@ class ArgoCdService:
             return False
         try:
             response = await self._client.get("/api/v1/applications")
-        except httpx.HTTPError:
+            if not (200 <= response.status_code < 300):
+                self._healthy = False
+                return False
+            payload = _as_dict(response.json())
+        except (httpx.HTTPError, ValueError):
             self._healthy = False
             return False
-        if response.status_code >= 400:
-            self._healthy = False
-            return False
-        payload = _as_dict(response.json())
         items = payload.get("items")
         if isinstance(items, list):
             self._last_app_count = len(items)
@@ -226,7 +234,10 @@ class ArgoCdService:
 
     async def _poll_loop(self) -> None:
         while True:
-            await self.poll_health_once()
+            try:
+                await self.poll_health_once()
+            except Exception:
+                self._healthy = False
             await asyncio.sleep(self._settings.poll_interval_seconds)
 
     async def list_applications(self) -> ArgoApplicationsResponse:
@@ -242,15 +253,20 @@ class ArgoCdService:
         payload = await self._request_json("GET", "/api/v1/applications")
         raw_items = payload.get("items")
         apps: list[ArgoApplication] = []
+        cross_ns: set[str] = set()
         if isinstance(raw_items, list):
             for item in raw_items:
-                app, _ = _parse_application(
+                app, _, meta_ns = _parse_application(
                     item,
                     web_base_url=self._settings.effective_web_url,
                     allow_actions=set(self._allowed_apps),
                     read_only=self._settings.read_only,
+                    app_namespace=self._settings.app_namespace,
                 )
+                if meta_ns and meta_ns != self._settings.app_namespace and app.name:
+                    cross_ns.add(app.name)
                 apps.append(app)
+        self._cross_namespace_apps = cross_ns
         self._last_app_count = len(apps)
         self._healthy = True
         return ArgoApplicationsResponse(
@@ -268,31 +284,38 @@ class ArgoCdService:
         payload = await self._request_json(
             "GET",
             f"/api/v1/applications/{quote(app_name, safe='')}",
+            params={"appNamespace": self._settings.app_namespace},
             not_found_detail=f"Argo CD application not found: {app_name}",
         )
-        app, resources = _parse_application(
+        app, resources, meta_ns = _parse_application(
             payload,
             web_base_url=self._settings.effective_web_url,
             allow_actions=set(self._allowed_apps),
             read_only=self._settings.read_only,
+            app_namespace=self._settings.app_namespace,
         )
+        if meta_ns and meta_ns != self._settings.app_namespace:
+            self._cross_namespace_apps.add(app_name)
+        else:
+            self._cross_namespace_apps.discard(app_name)
         self._healthy = True
         return ArgoApplicationDetailResponse(**app.model_dump(), resources=resources)
 
-    async def get_summary(self) -> dict[str, int]:
+    async def get_summary(self) -> dict[str, int | bool]:
         """Capability method consumed by infra_overview (argocd.applications)."""
 
         if not self._settings.is_configured or self._client is None:
-            return {"total": 0, "synced": 0, "healthy": 0}
+            return {"configured": False, "total": 0, "synced": 0, "healthy": 0}
         inventory = await self.list_applications()
         apps = inventory.applications
         return {
+            "configured": True,
             "total": len(apps),
             "synced": sum(1 for app in apps if app.sync_status == "Synced"),
             "healthy": sum(1 for app in apps if app.health_status == "Healthy"),
         }
 
-    def preview_action(
+    async def preview_action(
         self,
         *,
         name: str,
@@ -304,6 +327,7 @@ class ArgoCdService:
 
         app_name = _validate_app_name(name)
         self._enforce_write_policy(app_name, plugin)
+        await self._verify_app_namespace(app_name)
 
         risk = RiskLevel.REVERSIBLE if action == "sync" else RiskLevel.SAFE
         warnings: list[str] = []
@@ -346,6 +370,7 @@ class ArgoCdService:
 
         app_name = _validate_app_name(name)
         recorder = self._enforce_write_policy(app_name, plugin)
+        await self._verify_app_namespace(app_name)
         pending = self._pending_actions.pop(token, None)
         if pending is None:
             raise ArgoCdServiceError(
@@ -394,17 +419,18 @@ class ArgoCdService:
                 # Guardrail: sync never enables resource pruning automatically.
                 response = await self._client.post(
                     f"/api/v1/applications/{encoded_name}/sync",
+                    params={"appNamespace": self._settings.app_namespace},
                     json={"prune": False, "dryRun": False},
                 )
             elif action == "hard_refresh":
                 response = await self._client.get(
                     f"/api/v1/applications/{encoded_name}",
-                    params={"refresh": "hard"},
+                    params={"refresh": "hard", "appNamespace": self._settings.app_namespace},
                 )
             else:
                 response = await self._client.get(
                     f"/api/v1/applications/{encoded_name}",
-                    params={"refresh": "normal"},
+                    params={"refresh": "normal", "appNamespace": self._settings.app_namespace},
                 )
         except httpx.HTTPError as exc:
             audit_entry = await recorder.record(
@@ -428,7 +454,7 @@ class ArgoCdService:
                 details={"prune": False},
             )
 
-        if response.status_code >= 400:
+        if not (200 <= response.status_code < 300):
             audit_entry = await recorder.record(
                 AuditRecordInput(
                     plugin_id="gitops_argocd",
@@ -450,6 +476,11 @@ class ArgoCdService:
                 details={"prune": False, "upstream_status": response.status_code},
             )
 
+        success_text = (
+            f"Argo CD sync submitted asynchronously for {app_name}"
+            if action == "sync"
+            else f"Argo CD {action} completed for {app_name}"
+        )
         audit_entry = await recorder.record(
             AuditRecordInput(
                 plugin_id="gitops_argocd",
@@ -458,7 +489,7 @@ class ArgoCdService:
                 target=app_name,
                 risk=risk,
                 outcome="succeeded",
-                reason=f"Executed Argo CD {action} on {app_name}",
+                reason=success_text,
                 metadata={"prune": False},
             )
         )
@@ -467,7 +498,7 @@ class ArgoCdService:
             action_id=action,
             target=app_name,
             status="succeeded",
-            message=f"Argo CD {action} completed for {app_name}",
+            message=success_text,
             details={"prune": False},
         )
 
@@ -490,6 +521,11 @@ class ArgoCdService:
                 status.HTTP_403_FORBIDDEN,
                 f"Application is not in allowed_action_apps: {app_name}",
             )
+        if app_name in self._cross_namespace_apps:
+            raise ArgoCdServiceError(
+                status.HTTP_403_FORBIDDEN,
+                f"Application is outside configured app_namespace: {app_name}",
+            )
         recorder = require_audit_recorder(plugin, self._settings.read_only)
         if recorder is None:
             raise HTTPException(
@@ -498,16 +534,35 @@ class ArgoCdService:
             )
         return recorder
 
+    async def _verify_app_namespace(self, app_name: str) -> None:
+        payload = await self._request_json(
+            "GET",
+            f"/api/v1/applications/{quote(app_name, safe='')}",
+            params={"appNamespace": self._settings.app_namespace},
+            not_found_detail=f"Argo CD application not found: {app_name}",
+        )
+        metadata = _as_dict(payload.get("metadata"))
+        raw_ns = metadata.get("namespace")
+        meta_ns = raw_ns.strip() if isinstance(raw_ns, str) else ""
+        if meta_ns and meta_ns != self._settings.app_namespace:
+            self._cross_namespace_apps.add(app_name)
+            raise ArgoCdServiceError(
+                status.HTTP_403_FORBIDDEN,
+                f"Application is outside configured app_namespace: {app_name}",
+            )
+        self._cross_namespace_apps.discard(app_name)
+
     async def _request_json(
         self,
         method: str,
         path: str,
         *,
+        params: dict[str, str] | None = None,
         not_found_detail: str = "Argo CD resource not found",
     ) -> dict[str, Any]:
         assert self._client is not None
         try:
-            response = await self._client.request(method, path)
+            response = await self._client.request(method, path, params=params)
         except httpx.HTTPError as exc:
             self._healthy = False
             raise ArgoCdServiceError(
@@ -516,7 +571,7 @@ class ArgoCdService:
             ) from exc
         if response.status_code == status.HTTP_404_NOT_FOUND:
             raise ArgoCdServiceError(status.HTTP_404_NOT_FOUND, not_found_detail)
-        if response.status_code >= 400:
+        if not (200 <= response.status_code < 300):
             self._healthy = False
             raise ArgoCdServiceError(
                 status.HTTP_502_BAD_GATEWAY,

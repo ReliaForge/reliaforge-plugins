@@ -111,9 +111,10 @@ def _sample_argo_app(
     *,
     sync_status: str = "Synced",
     health_status: str = "Healthy",
+    meta_namespace: str = "argocd",
 ) -> dict[str, Any]:
     return {
-        "metadata": {"name": name},
+        "metadata": {"name": name, "namespace": meta_namespace},
         "spec": {
             "project": "platform",
             "destination": {"namespace": name},
@@ -129,7 +130,14 @@ def _sample_argo_app(
                     "name": f"{name}-api",
                     "status": "Synced" if sync_status == "Synced" else "OutOfSync",
                     "health": {"status": health_status},
-                }
+                },
+                {
+                    "kind": "ConfigMap",
+                    "namespace": name,
+                    "name": f"{name}-hook",
+                    "status": "Unknown",
+                    "health": {"status": "Healthy"},
+                },
             ],
         },
     }
@@ -196,11 +204,13 @@ async def test_gitops_argocd_read_endpoints_health_poll_and_capability(
     monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_API_TOKEN", "example-token-placeholder")
     monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_READ_ONLY", "true")
 
-    upstream_status = {"code": 200}
+    upstream_status = {"code": 200, "malformed": False}
 
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers.get("authorization") == "Bearer example-token-placeholder"
-        if upstream_status["code"] >= 400:
+        if upstream_status["malformed"]:
+            return httpx.Response(200, text="<html>proxy login</html>")
+        if upstream_status["code"] >= 300:
             return httpx.Response(upstream_status["code"], json={"message": "upstream down"})
         if request.url.path == "/api/v1/applications":
             return httpx.Response(
@@ -244,6 +254,7 @@ async def test_gitops_argocd_read_endpoints_health_poll_and_capability(
             assert body["argocd_web_url"] == "https://argo.example.com"
             assert len(body["applications"]) == 2
             assert body["applications"][0]["allowed_actions"] == []
+            assert body["applications"][0]["out_of_sync_count"] == 0
             assert body["applications"][1]["out_of_sync_count"] == 1
 
             detail_res = client.get("/api/v1/plugins/gitops_argocd/applications/monitoring")
@@ -264,9 +275,12 @@ async def test_gitops_argocd_read_endpoints_health_poll_and_capability(
             plugin = app.state.plugin_manager._records["gitops_argocd"].instance
             assert plugin is not None and plugin.service is not None
             summary = await plugin.service.get_summary()
-            assert summary == {"total": 2, "synced": 1, "healthy": 1}
+            assert summary == {"configured": True, "total": 2, "synced": 1, "healthy": 1}
 
             upstream_status["code"] = 500
+            assert await plugin.service.poll_health_once() is False
+            upstream_status["code"] = 200
+            upstream_status["malformed"] = True
             assert await plugin.service.poll_health_once() is False
             health = plugin.health()
             assert health.status.value == "degraded"
@@ -282,16 +296,32 @@ def test_gitops_argocd_fail_closed_audit_and_guarded_actions_with_prune_false(
     monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_ARGOCD_URL", "https://argo.example.com")
     monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_API_TOKEN", "example-token-placeholder")
     monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_READ_ONLY", "false")
-    monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_ALLOWED_ACTION_APPS", '["monitoring"]')
+    monkeypatch.setenv(
+        "RELIAFORGE_GITOPS_ARGOCD_ALLOWED_ACTION_APPS",
+        '["monitoring", "foreign-ns-app"]',
+    )
 
     seen_calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/applications":
-            return httpx.Response(200, json={"items": [_sample_argo_app("monitoring")]})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        _sample_argo_app("monitoring"),
+                        _sample_argo_app("foreign-ns-app", meta_namespace="team-b"),
+                    ]
+                },
+            )
         if request.url.path == "/api/v1/applications/monitoring":
             seen_calls.append((request.method, str(request.url), None))
             return httpx.Response(200, json=_sample_argo_app("monitoring"))
+        if request.url.path == "/api/v1/applications/foreign-ns-app":
+            return httpx.Response(
+                200,
+                json=_sample_argo_app("foreign-ns-app", meta_namespace="team-b"),
+            )
         if request.url.path == "/api/v1/applications/monitoring/sync":
             payload = json.loads(request.content.decode("utf-8"))
             seen_calls.append((request.method, str(request.url), payload))
@@ -331,6 +361,25 @@ def test_gitops_argocd_fail_closed_audit_and_guarded_actions_with_prune_false(
     with patch.object(shared_http, "build_async_client", side_effect=factory):
         app = create_app(dev_settings)
         with TestClient(app) as client:
+            apps_by_name = {
+                a["name"]: a
+                for a in client.get("/api/v1/plugins/gitops_argocd/applications").json()[
+                    "applications"
+                ]
+            }
+            assert apps_by_name["monitoring"]["allowed_actions"] == [
+                "refresh",
+                "hard_refresh",
+                "sync",
+            ]
+            assert apps_by_name["foreign-ns-app"]["allowed_actions"] == []
+
+            cross_ns_preview = client.post(
+                "/api/v1/plugins/gitops_argocd/applications/foreign-ns-app/actions/preview",
+                json={"action": "sync"},
+            )
+            assert cross_ns_preview.status_code == 403
+
             disallowed = client.post(
                 "/api/v1/plugins/gitops_argocd/applications/other-app/actions/preview",
                 json={"action": "sync"},
@@ -361,6 +410,8 @@ def test_gitops_argocd_fail_closed_audit_and_guarded_actions_with_prune_false(
                 assert exec_body["action_id"] == action
                 assert exec_body["audit_id"].startswith("aud-")
                 assert exec_body["details"] == {"prune": False}
+                if action == "sync":
+                    assert "submitted asynchronously" in exec_body["message"]
 
                 replay = client.post(
                     "/api/v1/plugins/gitops_argocd/applications/monitoring/actions/execute",
@@ -397,7 +448,9 @@ async def test_gitops_argocd_actor_mismatch_and_upstream_failure_audit(
 
     async def failing_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/applications/monitoring/sync":
-            return httpx.Response(500, json={"error": "sync error"})
+            return httpx.Response(302, headers={"Location": "https://argo.example.com/login"})
+        if request.url.path == "/api/v1/applications/monitoring":
+            return httpx.Response(200, json=_sample_argo_app("monitoring"))
         return httpx.Response(200, json={"items": []})
 
     class _FakeRecorder:
@@ -445,7 +498,7 @@ async def test_gitops_argocd_actor_mismatch_and_upstream_failure_audit(
         assert await plugin.start() is True
         assert plugin.service is not None
 
-        preview = plugin.service.preview_action(
+        preview = await plugin.service.preview_action(
             name="monitoring",
             action="sync",
             actor="alice@example.com",
@@ -460,7 +513,7 @@ async def test_gitops_argocd_actor_mismatch_and_upstream_failure_audit(
             )
         assert mismatch.value.status_code == 403
 
-        preview2 = plugin.service.preview_action(
+        preview2 = await plugin.service.preview_action(
             name="monitoring",
             action="sync",
             actor="alice@example.com",

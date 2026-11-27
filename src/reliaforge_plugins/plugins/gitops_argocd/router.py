@@ -35,21 +35,6 @@ def _get_service(plugin: Plugin) -> ArgoCdService:
     return plugin.service
 
 
-def _handle_sync(plugin: Plugin, fn: Callable[[], _T]) -> _T:
-    try:
-        return fn()
-    except ArgoCdServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    except HTTPException:
-        raise
-    except Exception as exc:
-        plugin.logger.error("argocd request failed (%s)", type(exc).__name__)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        ) from exc
-
-
 async def _handle_async(plugin: Plugin, fn: Callable[[], Awaitable[_T]]) -> _T:
     try:
         return await fn()
@@ -93,7 +78,7 @@ def create_router(plugin: Plugin) -> APIRouter:
         principal: Annotated[ManagementPrincipal, Depends(current_principal)],
     ) -> ArgoActionPreviewResponse:
         service = _get_service(plugin)
-        return _handle_sync(
+        return await _handle_async(
             plugin,
             lambda: service.preview_action(
                 name=name,

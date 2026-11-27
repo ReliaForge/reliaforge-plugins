@@ -46,6 +46,7 @@ from .models import (
     ObsActionExecuteResponse,
     ObsActionPreviewResponse,
     ObservabilityStatusResponse,
+    ReadSilenceMatcher,
     SilenceItem,
     SilenceMatcher,
 )
@@ -101,12 +102,12 @@ _CURATED_METRICS: tuple[_CuratedMetricSpec, ...] = (
         metric_id="http_error_ratio",
         label="HTTP 5xx Ratio",
         instant_query=(
-            '100 * (sum(rate(http_requests_total{status=~"5.."}[5m])) '
-            "/ clamp_min(sum(rate(http_requests_total[5m])), 1))"
+            '100 * ((sum(rate(http_requests_total{status=~"5.."}[5m])) or vector(0)) '
+            "/ (sum(rate(http_requests_total[5m])) > 0) or vector(0))"
         ),
         range_query=(
-            '100 * (sum(rate(http_requests_total{status=~"5.."}[5m])) '
-            "/ clamp_min(sum(rate(http_requests_total[5m])), 1))"
+            '100 * ((sum(rate(http_requests_total{status=~"5.."}[5m])) or vector(0)) '
+            "/ (sum(rate(http_requests_total[5m])) > 0) or vector(0))"
         ),
         unit="percent",
         warn_threshold=1.0,
@@ -280,18 +281,19 @@ def _parse_alertmanager_silences(raw: object) -> list[SilenceItem]:
         obj = _as_dict(item)
         status_block = _as_dict(obj.get("status"))
         raw_matchers = obj.get("matchers")
-        matchers: list[SilenceMatcher] = []
+        matchers: list[ReadSilenceMatcher] = []
         if isinstance(raw_matchers, list):
             for matcher_raw in raw_matchers:
                 m = _as_dict(matcher_raw)
                 name = str(m.get("name") or "")
-                value = str(m.get("value") or "")
-                if name and value:
+                value = str(m.get("value") if m.get("value") is not None else "")
+                if name:
                     matchers.append(
-                        SilenceMatcher(
+                        ReadSilenceMatcher(
                             name=name,
                             value=value,
                             is_regex=bool(m.get("isRegex", m.get("is_regex", False))),
+                            is_equal=bool(m.get("isEqual", m.get("is_equal", True))),
                         )
                     )
         silences.append(
@@ -426,9 +428,9 @@ class ObservabilityService:
             return False
         try:
             response = await client.get(path)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError):
             return False
-        return 200 <= response.status_code < 400
+        return 200 <= response.status_code < 300
 
     async def poll_health_once(self) -> None:
         """Probe all configured sub-backends concurrently and update cached flags."""
@@ -447,7 +449,15 @@ class ObservabilityService:
 
     async def _poll_loop(self) -> None:
         while True:
-            await self.poll_health_once()
+            try:
+                await self.poll_health_once()
+            except Exception:
+                if self._prom_client is not None:
+                    self._prom_healthy = False
+                if self._loki_client is not None:
+                    self._loki_healthy = False
+                if self._am_client is not None:
+                    self._am_healthy = False
             await asyncio.sleep(self._settings.poll_interval_seconds)
 
     async def get_status(self) -> ObservabilityStatusResponse:
@@ -510,7 +520,7 @@ class ObservabilityService:
         search: str | None,
         level: str | None,
         time_range: str,
-        limit: int,
+        limit: int | None,
         direction: Literal["backward", "forward"],
     ) -> LogQueryResponse:
         """Validate bounds, construct a safe literal LogQL query, and query Loki."""
@@ -520,7 +530,8 @@ class ObservabilityService:
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 f"Unsupported log range: {time_range}",
             )
-        if limit < 1 or limit > self._settings.max_log_limit:
+        effective_limit = min(200, self._settings.max_log_limit) if limit is None else limit
+        if effective_limit < 1 or effective_limit > self._settings.max_log_limit:
             raise ObservabilityServiceError(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 f"limit must be between 1 and {self._settings.max_log_limit}",
@@ -539,12 +550,12 @@ class ObservabilityService:
             "query": query,
             "start": str(int(start_dt.timestamp() * 1_000_000_000)),
             "end": str(int(end_dt.timestamp() * 1_000_000_000)),
-            "limit": str(limit),
+            "limit": str(effective_limit),
             "direction": direction,
         }
         payload = await self._request_json(client, "GET", "/loki/api/v1/query_range", params=params)
         self._loki_healthy = True
-        entries = _parse_loki_entries(payload, direction=direction, limit=limit)
+        entries = _parse_loki_entries(payload, direction=direction, limit=effective_limit)
         return LogQueryResponse(query=query, entries=entries)
 
     async def get_metrics_summary(self) -> MetricsSummaryResponse:
@@ -631,16 +642,29 @@ class ObservabilityService:
             silences=_parse_alertmanager_silences(silences_raw),
         )
 
-    async def get_alert_counts(self) -> dict[str, int]:
+    async def get_alert_counts(self) -> dict[str, int | bool]:
         """Capability method consumed by infra_overview (observability.alerts)."""
 
         if self._settings.alertmanager_url is None or self._am_client is None:
-            return {"firing": 0, "silenced": 0}
-        inventory = await self.get_alerts()
-        return {
-            "firing": sum(1 for item in inventory.alerts if item.state == "active"),
-            "silenced": sum(1 for item in inventory.alerts if item.state == "suppressed"),
-        }
+            return {"configured": False, "firing": 0, "silenced": 0}
+        raw_alerts = await self._request_raw_json(
+            self._am_client,
+            "GET",
+            "/api/v2/alerts",
+            backend="alertmanager",
+        )
+        self._am_healthy = True
+        firing = 0
+        silenced = 0
+        if isinstance(raw_alerts, list):
+            for item in raw_alerts:
+                status_block = _as_dict(_as_dict(item).get("status"))
+                if str(status_block.get("state") or "") == "active":
+                    firing += 1
+                silenced_by = status_block.get("silencedBy")
+                if isinstance(silenced_by, list) and len(silenced_by) > 0:
+                    silenced += 1
+        return {"configured": True, "firing": firing, "silenced": silenced}
 
     def preview_create_silence(
         self,
@@ -872,7 +896,7 @@ class ObservabilityService:
                 details={},
             )
 
-        if response.status_code >= 400:
+        if not (200 <= response.status_code < 300):
             audit_entry = await recorder.record(
                 AuditRecordInput(
                     plugin_id="observability",
@@ -996,7 +1020,7 @@ class ObservabilityService:
                 status.HTTP_502_BAD_GATEWAY,
                 f"{backend} upstream request failed ({type(exc).__name__})",
             ) from exc
-        if response.status_code >= 400:
+        if not (200 <= response.status_code < 300):
             self._mark_backend_unhealthy(backend)
             raise ObservabilityServiceError(
                 status.HTTP_502_BAD_GATEWAY,

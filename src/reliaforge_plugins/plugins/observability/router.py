@@ -88,7 +88,7 @@ def _register_log_routes(router: APIRouter, plugin: Plugin) -> None:
         search: str | None = None,
         level: str | None = None,
         time_range: str = Query(default="1h", alias="range"),
-        limit: int = 200,
+        limit: int | None = None,
         direction: Literal["backward", "forward"] = "backward",
     ) -> LogQueryResponse:
         service = _get_service(plugin)

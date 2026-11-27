@@ -142,6 +142,7 @@ def _handle_prometheus(request: httpx.Request) -> httpx.Response | None:
         return httpx.Response(200, text="ready")
     if path == "/api/v1/query":
         query_text = request.url.params.get("query", "")
+        assert "clamp_min" not in query_text
         if "http_requests_total" in query_text:
             return httpx.Response(200, json={"status": "success", "data": {"result": []}})
         return httpx.Response(
@@ -196,8 +197,15 @@ def _handle_alertmanager(
                     "fingerprint": "fp-002",
                     "labels": {"alertname": "DiskHigh", "severity": "warning"},
                     "annotations": {"summary": "Disk > 80%"},
-                    "status": {"state": "suppressed"},
+                    "status": {"state": "suppressed", "silencedBy": ["sil-001"]},
                     "startsAt": "2026-11-27T10:00:00Z",
+                },
+                {
+                    "fingerprint": "fp-003",
+                    "labels": {"alertname": "InhibitedAlert", "severity": "warning"},
+                    "annotations": {"summary": "Inhibited"},
+                    "status": {"state": "suppressed", "inhibitedBy": ["fp-001"]},
+                    "startsAt": "2026-11-27T10:05:00Z",
                 },
             ],
         )
@@ -212,7 +220,20 @@ def _handle_alertmanager(
                     "startsAt": "2026-11-27T11:00:00Z",
                     "endsAt": "2026-11-27T12:00:00Z",
                     "status": {"state": "active"},
-                    "matchers": [{"name": "alertname", "value": "DiskHigh", "isRegex": False}],
+                    "matchers": [
+                        {
+                            "name": "alertname",
+                            "value": "DiskHigh",
+                            "isRegex": False,
+                            "isEqual": True,
+                        },
+                        {
+                            "name": "env",
+                            "value": "",
+                            "isRegex": True,
+                            "isEqual": False,
+                        },
+                    ],
                 }
             ],
         )
@@ -456,12 +477,23 @@ async def test_observability_logs_metrics_alerts_and_silence_workflow(
 
             alerts_res = client.get("/api/v1/plugins/observability/alerts")
             assert alerts_res.status_code == 200
-            assert len(alerts_res.json()["alerts"]) == 2
-            assert alerts_res.json()["silences"][0]["id"] == "sil-001"
+            assert len(alerts_res.json()["alerts"]) == 3
+            silence_item = alerts_res.json()["silences"][0]
+            assert silence_item["id"] == "sil-001"
+            assert silence_item["matchers"][1] == {
+                "name": "env",
+                "value": "",
+                "is_regex": True,
+                "is_equal": False,
+            }
 
             obs_plugin = app.state.plugin_manager._records["observability"].instance
             assert obs_plugin is not None and obs_plugin.service is not None
-            assert await obs_plugin.service.get_alert_counts() == {"firing": 1, "silenced": 1}
+            assert await obs_plugin.service.get_alert_counts() == {
+                "configured": True,
+                "firing": 1,
+                "silenced": 1,
+            }
 
             _verify_silence_mutations(app, client, posted_silences, deleted_silences)
 
@@ -602,3 +634,62 @@ async def test_observability_upstream_failures_and_poll_degradation(
                 "alertmanager_configured": True,
                 "alertmanager_healthy": False,
             }
+
+
+def test_observability_default_limit_clamp_and_strict_2xx_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_all_obs_env(monkeypatch, read_only="false")
+    monkeypatch.setenv("RELIAFORGE_OBSERVABILITY_MAX_LOG_LIMIT", "100")
+
+    captured_loki_limits: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if (
+            request.url.host == "loki.example.com"
+            and request.url.path == "/loki/api/v1/query_range"
+        ):
+            captured_loki_limits.append(request.url.params.get("limit", ""))
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        if (
+            request.url.host == "alertmanager.example.com"
+            and request.url.path == "/api/v2/silences"
+            and request.method == "POST"
+        ):
+            return httpx.Response(307, headers={"Location": "https://alertmanager.example.com/sso"})
+        return httpx.Response(200, json=[])
+
+    stub_root = _write_stub_ops_audit(tmp_path)
+    settings = AppSettings(
+        environment="test",
+        host="127.0.0.1",
+        auth_mode="development",
+        plugin_paths=f"{PLUGINS_ROOT}{os.pathsep}{stub_root}",
+        plugin_entry_points=False,
+        enabled_plugins=["ops_audit", "observability"],
+    )
+    with patch.object(shared_http, "build_async_client", side_effect=_mock_client_factory(handler)):
+        with TestClient(create_app(settings)) as client:
+            omitted_limit = client.get("/api/v1/plugins/observability/logs/query")
+            assert omitted_limit.status_code == 200
+            assert captured_loki_limits == ["100"]
+
+            explicit_over = client.get("/api/v1/plugins/observability/logs/query?limit=101")
+            assert explicit_over.status_code == 422
+
+            preview = client.post(
+                "/api/v1/plugins/observability/silences/preview",
+                json={
+                    "matchers": [{"name": "alertname", "value": "DiskHigh", "is_regex": False}],
+                    "duration_minutes": 30,
+                    "comment": "redirect test",
+                },
+            )
+            assert preview.status_code == 200
+            executed = client.post(
+                "/api/v1/plugins/observability/silences/execute",
+                json={"token": preview.json()["token"]},
+            )
+            assert executed.status_code == 200
+            assert executed.json()["status"] == "failed"

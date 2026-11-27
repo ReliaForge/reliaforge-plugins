@@ -330,7 +330,7 @@ class InfraOverviewService:
         overview = _to_mapping(overview_raw)
         if overview.get("configured") is False:
             return _ProxmoxResult(
-                ProviderHealthSummary(id="proxmox", status="degraded", summary="Not configured"),
+                ProviderHealthSummary(id="proxmox", status="unavailable", summary="Not configured"),
                 [],
             )
         nodes_raw = overview.get("nodes")
@@ -419,7 +419,7 @@ class InfraOverviewService:
             return _KubernetesResult(
                 ProviderHealthSummary(
                     id="kubernetes",
-                    status="degraded",
+                    status="unavailable",
                     summary="Not configured",
                 ),
                 empty_summary,
@@ -491,7 +491,25 @@ class InfraOverviewService:
                 AlertsOverviewSummary(),
             )
 
+        if counts_raw is None:
+            return _AlertsResult(
+                ProviderHealthSummary(
+                    id="observability",
+                    status="unavailable",
+                    summary="Not configured",
+                ),
+                AlertsOverviewSummary(),
+            )
         counts = _to_mapping(counts_raw)
+        if counts.get("configured") is False:
+            return _AlertsResult(
+                ProviderHealthSummary(
+                    id="observability",
+                    status="unavailable",
+                    summary="Not configured",
+                ),
+                AlertsOverviewSummary(),
+            )
         firing = int(counts.get("firing") or 0)
         silenced = int(counts.get("silenced") or 0)
         return _AlertsResult(
@@ -544,7 +562,25 @@ class InfraOverviewService:
                 ArgoCdOverviewSummary(),
             )
 
+        if summary_raw is None:
+            return _ArgoResult(
+                ProviderHealthSummary(
+                    id="gitops_argocd",
+                    status="unavailable",
+                    summary="Not configured",
+                ),
+                ArgoCdOverviewSummary(),
+            )
         summary = _to_mapping(summary_raw)
+        if summary.get("configured") is False:
+            return _ArgoResult(
+                ProviderHealthSummary(
+                    id="gitops_argocd",
+                    status="unavailable",
+                    summary="Not configured",
+                ),
+                ArgoCdOverviewSummary(),
+            )
         total = int(summary.get("total") or 0)
         synced = int(summary.get("synced") or 0)
         healthy = int(summary.get("healthy") or 0)
