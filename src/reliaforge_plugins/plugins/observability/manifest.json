@@ -1,0 +1,35 @@
+{
+  "id": "observability",
+  "name": "Observability",
+  "version": "1.0.0",
+  "description": "Prometheus metrics, Loki log queries, Alertmanager alerts and silences, and Grafana/Tempo deep links.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [
+    {
+      "id": "ops_audit",
+      "version": "^1.0.0",
+      "optional": true
+    }
+  ],
+  "capabilities": [
+    "observability.logs",
+    "observability.metrics",
+    "observability.alerts"
+  ],
+  "frontend": {
+    "category": "Observability",
+    "ui_mode": "esm",
+    "nav": [
+      {
+        "label": "Logs & Alerts",
+        "label_zh": "日志与告警",
+        "path": "",
+        "icon": "activity",
+        "order": 40,
+        "section": "workspace"
+      }
+    ],
+    "provides_themes": []
+  }
+}

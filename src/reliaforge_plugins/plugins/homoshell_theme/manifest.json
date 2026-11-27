@@ -1,0 +1,16 @@
+{
+  "id": "homoshell_theme",
+  "name": "HomoShell PC-98 Theme",
+  "version": "1.0.0",
+  "description": "Retro PC-98 phosphor emerald and cyan console appearance theme.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [],
+  "capabilities": [],
+  "frontend": {
+    "category": "Appearance",
+    "ui_mode": "esm",
+    "nav": [],
+    "provides_themes": ["homoshell-pc98"]
+  }
+}
