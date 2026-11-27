@@ -1,0 +1,25 @@
+{
+  "id": "ops_audit",
+  "name": "Operations Audit",
+  "version": "1.0.0",
+  "description": "Append-only SQLite audit log for platform lifecycle events and infrastructure operations.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [],
+  "capabilities": ["ops_audit.recorder"],
+  "frontend": {
+    "category": "Governance",
+    "ui_mode": "esm",
+    "nav": [
+      {
+        "label": "Audit Log",
+        "label_zh": "操作审计",
+        "path": "",
+        "icon": "scroll-text",
+        "order": 90,
+        "section": "operations"
+      }
+    ],
+    "provides_themes": []
+  }
+}
