@@ -19,6 +19,7 @@ from reliaforge_plugins._shared.intents import (
 from reliaforge_plugins._shared.sse import sse_response
 
 from .client import (
+    KubeAuditUnavailableError,
     KubeNotConfiguredError,
     KubePolicyError,
     KubeUpstreamError,
@@ -62,6 +63,11 @@ async def _run_service_call(call: Callable[[], Awaitable[T]]) -> T:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+    except KubeAuditUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="audit_unavailable",
         ) from exc
     except KubeValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

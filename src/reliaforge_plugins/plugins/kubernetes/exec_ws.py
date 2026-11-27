@@ -329,23 +329,28 @@ async def handle_pod_exec(
 
     try:
         async with sessions.track(websocket, actor=actor, target=target) as session_id:
-            await recorder.record(
-                AuditRecordInput(
-                    plugin_id="kubernetes",
-                    actor=actor,
-                    action="pod.exec",
-                    target=target,
-                    risk=RiskLevel.SENSITIVE,
-                    outcome="started",
-                    reason=f"Opened pod exec session on {target}",
-                    metadata={
-                        "namespace": safe_ns,
-                        "pod": safe_pod,
-                        "container": safe_container or "",
-                        "shell": resolved_shell,
-                    },
+            try:
+                await recorder.record(
+                    AuditRecordInput(
+                        plugin_id="kubernetes",
+                        actor=actor,
+                        action="pod.exec",
+                        target=target,
+                        risk=RiskLevel.SENSITIVE,
+                        outcome="started",
+                        reason=f"Opened pod exec session on {target}",
+                        metadata={
+                            "namespace": safe_ns,
+                            "pod": safe_pod,
+                            "container": safe_container or "",
+                            "shell": resolved_shell,
+                        },
+                    )
                 )
-            )
+            except Exception:
+                await websocket.send_text(encode_error("audit_unavailable"))
+                await _safe_close_browser(websocket, code=1013, reason="audit_unavailable")
+                return
             k8s_ws = None
             try:
                 k8s_ws = await _connect_k8s_exec(

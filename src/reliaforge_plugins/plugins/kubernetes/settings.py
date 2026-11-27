@@ -18,6 +18,7 @@ class KubernetesSettings(PluginSettings):
     cluster_name: str = Field(default="kubernetes", min_length=1, max_length=120)
     api_url: str = ""
     kubeconfig_path: Path | None = None
+    context: str = ""
     service_account_dir: Path = Path("/var/run/secrets/kubernetes.io/serviceaccount")
     verify_tls: bool = True
     ca_bundle_path: Path | None = None

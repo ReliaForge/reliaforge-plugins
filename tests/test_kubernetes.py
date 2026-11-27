@@ -25,6 +25,7 @@ from reliaforge.plugins.manager import PluginManager
 from starlette.websockets import WebSocketDisconnect
 
 from reliaforge_plugins.plugins.kubernetes.auth import (
+    KubeConfigError,
     UnsupportedKubeAuthError,
     load_kube_auth,
 )
@@ -164,9 +165,13 @@ def _k8s_get_fixtures() -> dict[str, Any]:
             "metadata": {"name": "nightly", "namespace": "default"},
             "spec": {
                 "jobTemplate": {
+                    "metadata": {
+                        "labels": {"team": "platform"},
+                        "annotations": {"cronjob.example.com/owner": "sre"},
+                    },
                     "spec": {
                         "template": {"spec": {"containers": [{"name": "job", "image": "busybox"}]}}
-                    }
+                    },
                 }
             },
         },
@@ -1041,3 +1046,233 @@ def test_kubernetes_quantities_health_failure_action_validation_and_exec_idle(
             headers=headers,
         ) as ws:
             assert ws.receive_json() == {"type": "error", "reason": "session_idle_timeout"}
+
+
+def test_kubernetes_audit_fixes_kubeconfig_wss_tls_ca_rotation_sse_cronjob_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl
+
+    from reliaforge_plugins.plugins.kubernetes.client import KubernetesClient
+
+    absent_sa = tmp_path / "absent-sa"
+
+    # 1. Strict kubeconfig context matching: empty current-context fails; settings.context works.
+    strict_kubeconfig = tmp_path / "strict-kubeconfig.yaml"
+    strict_kubeconfig.write_text(
+        json.dumps(
+            {
+                "current-context": "",
+                "clusters": [
+                    {
+                        "name": "c-prod",
+                        "cluster": {
+                            "server": "https://k8s.example.com:6443",
+                            "insecure-skip-tls-verify": True,
+                        },
+                    }
+                ],
+                "contexts": [{"name": "prod", "context": {"cluster": "c-prod", "user": "u-prod"}}],
+                "users": [{"name": "u-prod", "user": {"token": "example-strict-token"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(KubeConfigError, match="current-context is empty"):
+        load_kube_auth(
+            KubernetesSettings(kubeconfig_path=strict_kubeconfig, service_account_dir=absent_sa)
+        )
+    selected_auth = load_kube_auth(
+        KubernetesSettings(
+            kubeconfig_path=strict_kubeconfig,
+            context="prod",
+            service_account_dir=absent_sa,
+        )
+    )
+    assert selected_auth is not None
+    # 2. wss:// unverified SSLContext returns SSLContext(CERT_NONE), NEVER ssl=False!
+    ws_ssl = selected_auth.websocket_ssl("wss://k8s.example.com:6443/api/v1/pods/exec")
+    assert isinstance(ws_ssl, ssl.SSLContext)
+    assert ws_ssl.verify_mode == ssl.CERT_NONE
+    assert ws_ssl.check_hostname is False
+
+    # Missing cluster/user fails instead of falling back.
+    bad_cluster_kc = tmp_path / "bad-cluster.yaml"
+    bad_cluster_kc.write_text(
+        json.dumps(
+            {
+                "current-context": "prod",
+                "clusters": [{"name": "other", "cluster": {"server": "https://k8s.example.com"}}],
+                "contexts": [{"name": "prod", "context": {"cluster": "missing", "user": "u"}}],
+                "users": [{"name": "u", "user": {"token": "example-token"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(KubeConfigError, match="cluster entry not found"):
+        load_kube_auth(
+            KubernetesSettings(kubeconfig_path=bad_cluster_kc, service_account_dir=absent_sa)
+        )
+
+    # 3. Safe CA rotation retires old client, then closes all in aclose().
+    ca_file = tmp_path / "ca.crt"
+    ca_file.write_text("initial", encoding="utf-8")
+    sa_dir = tmp_path / "sa-rot"
+    sa_dir.mkdir()
+    (sa_dir / "token").write_text("example-sa-token", encoding="utf-8")
+    rot_settings = KubernetesSettings(
+        api_url="https://k8s.example.com:6443",
+        service_account_dir=sa_dir,
+        ca_bundle_path=ca_file,
+    )
+    rot_auth = load_kube_auth(rot_settings)
+    assert rot_auth is not None
+    # Avoid real TLS parsing of dummy CA text by stubbing _create_bounded_client cleanly.
+    created_clients: list[Any] = []
+    from reliaforge_plugins._shared.http import BoundedClient
+
+    class _CountingClient(KubernetesClient):
+        def _create_bounded_client(self) -> BoundedClient:
+            raw = httpx.AsyncClient(
+                base_url="https://k8s.example.com:6443",
+                transport=_build_k8s_mock_transport(),
+            )
+            bounded = BoundedClient(raw)
+            created_clients.append(bounded)
+            return bounded
+
+    k8s_client = _CountingClient(rot_settings, rot_auth)
+    first_bounded = created_clients[0]
+    ca_file.write_text("rotated-ca-bundle-content", encoding="utf-8")
+    loop = asyncio.new_event_loop()
+    try:
+        swapped = loop.run_until_complete(k8s_client._ensure_current_client())
+        assert swapped is created_clients[1]
+        assert first_bounded in k8s_client._retired_clients
+        assert first_bounded.client.is_closed is False
+        loop.run_until_complete(k8s_client.aclose())
+        assert first_bounded.client.is_closed is True
+        assert created_clients[1].client.is_closed is True
+    finally:
+        loop.close()
+
+    # 4. End-to-end checks: SSE default container, series.lastObservedTime,
+    #    CronJob jobTemplate.metadata, oversized target rejection, and pre-mutation audit.
+    _configure_sa_env(
+        monkeypatch,
+        tmp_path,
+        read_only=False,
+        allowed_namespaces=["default"],
+    )
+    settings, headers = _make_proxy_settings(enabled_plugins=["ops_audit", "kubernetes"])
+    captured_log_queries: list[str] = []
+    captured_mutations: list[tuple[str, str, Any]] = []
+
+    def audit_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/events":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {"namespace": "default"},
+                            "type": "Normal",
+                            "reason": "Pulled",
+                            "involvedObject": {"kind": "Pod", "name": "web-abc"},
+                            "message": "Pulled image",
+                            "series": {"count": 4, "lastObservedTime": "2026-11-27T13:45:00Z"},
+                            "eventTime": "2026-11-27T13:00:00Z",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/namespaces/default/pods/web-abc/log":
+            captured_log_queries.append(str(request.url.query))
+        return _build_k8s_mock_transport(recorded_mutations=captured_mutations).handler(request)
+
+    app = create_app(settings)
+    kube_plugin: Any = app.state.plugin_manager._records["kubernetes"].instance
+    assert kube_plugin is not None
+    kube_plugin.http_transport = httpx.MockTransport(audit_handler)
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        # series.lastObservedTime preferred over eventTime
+        ev_resp = client.get("/api/v1/plugins/kubernetes/events", headers=headers).json()
+        assert ev_resp["events"][0]["last_seen"] == "2026-11-27T13:45:00Z"
+        assert ev_resp["events"][0]["count"] == 4
+
+        # stream_pod_logs resolves default container=app when container omitted
+        sse_resp = client.get(
+            "/api/v1/plugins/kubernetes/pods/default/web-abc/logs/stream",
+            headers=headers,
+        )
+        assert sse_resp.status_code == 200
+        assert any("container=app" in q for q in captured_log_queries)
+
+        # Oversized target (> 256 chars) rejected at preview
+        oversized = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview",
+            json={
+                "action": "delete_pod",
+                "namespace": "default",
+                "kind": "Pod",
+                "name": "p" * 250,
+            },
+            headers=headers,
+        )
+        assert oversized.status_code == 400
+
+        # CronJob trigger preserves jobTemplate.metadata.labels and annotations
+        pv_cj = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview",
+            json={
+                "action": "trigger_cronjob",
+                "namespace": "default",
+                "kind": "CronJob",
+                "name": "nightly",
+            },
+            headers=headers,
+        )
+        assert pv_cj.status_code == 200
+        ex_cj = client.post(
+            "/api/v1/plugins/kubernetes/actions/execute",
+            json={"token": pv_cj.json()["token"]},
+            headers=headers,
+        )
+        assert ex_cj.status_code == 200
+        job_post_body = captured_mutations[-1][2]
+        assert job_post_body["metadata"]["labels"] == {"team": "platform"}
+        assert job_post_body["metadata"]["annotations"] == {
+            "cronjob.example.com/owner": "sre",
+            "cronjob.kubernetes.io/instantiate": "manual",
+        }
+
+        # Pre-mutation audit write failure aborts BEFORE touching K8s upstream (returns 503)!
+        pv_fail = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview",
+            json={
+                "action": "delete_pod",
+                "namespace": "default",
+                "kind": "Pod",
+                "name": "web-abc",
+            },
+            headers=headers,
+        )
+        assert pv_fail.status_code == 200
+        mutations_before = len(captured_mutations)
+        audit_plugin: Any = app.state.plugin_manager._records["ops_audit"].instance
+        assert audit_plugin is not None
+
+        async def broken_record(_entry: Any) -> Any:
+            raise RuntimeError("sqlite disk full")
+
+        audit_plugin._service.record = broken_record
+        failed_exec = client.post(
+            "/api/v1/plugins/kubernetes/actions/execute",
+            json={"token": pv_fail.json()["token"]},
+            headers=headers,
+        )
+        assert failed_exec.status_code == 503
+        assert failed_exec.json()["detail"] == "audit_unavailable"
+        assert len(captured_mutations) == mutations_before

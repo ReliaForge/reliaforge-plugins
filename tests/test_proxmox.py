@@ -856,3 +856,26 @@ def test_proxmox_error_mapping_capabilities_and_terminal_limits(
         ) as ws:
             err = ws.receive_json()
             assert err == {"type": "error", "reason": "session_idle_timeout"}
+
+        # Pre-mutation audit write failure aborts BEFORE calling PVE upstream.
+        pv_pre = client.post(
+            "/api/v1/plugins/proxmox/nodes/pve-01/qemu/102/actions/preview",
+            json={"action": "reboot"},
+            headers=headers,
+        )
+        assert pv_pre.status_code == 200
+        audit_plugin: Any = app.state.plugin_manager._records["ops_audit"].instance
+        assert audit_plugin is not None
+
+        async def broken_record(_entry: Any) -> Any:
+            raise RuntimeError("sqlite error")
+
+        audit_plugin._service.record = broken_record
+        state["fail_status"] = False
+        pre_fail_exec = client.post(
+            "/api/v1/plugins/proxmox/nodes/pve-01/qemu/102/actions/execute",
+            json={"token": pv_pre.json()["token"]},
+            headers=headers,
+        )
+        assert pre_fail_exec.status_code == 503
+        assert pre_fail_exec.json()["detail"] == "audit_unavailable"

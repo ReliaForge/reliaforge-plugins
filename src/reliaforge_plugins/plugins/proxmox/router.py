@@ -32,7 +32,7 @@ from .models import (
     ProxmoxTasksResponse,
     RrdTimeframe,
 )
-from .service import ProxmoxPolicyError
+from .service import ProxmoxAuditUnavailableError, ProxmoxPolicyError
 from .terminal import handle_lxc_terminal
 
 if TYPE_CHECKING:
@@ -48,6 +48,11 @@ async def _run_service_call(call: Callable[[], Awaitable[T]]) -> T:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+    except ProxmoxAuditUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="audit_unavailable",
         ) from exc
     except ProxmoxValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

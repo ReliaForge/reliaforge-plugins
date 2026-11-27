@@ -31,6 +31,10 @@ class KubePolicyError(PermissionError):
     """Raised when read_only or namespace allowlist policy rejects an operation."""
 
 
+class KubeAuditUnavailableError(RuntimeError):
+    """Raised when fail-closed audit persistence fails before upstream mutation."""
+
+
 class KubeUpstreamError(KubeError):
     """Raised when the Kubernetes APIServer fails or returns an HTTP error."""
 
@@ -54,6 +58,7 @@ class KubernetesClient:
         self._transport = transport
         self._ca_fingerprint = auth.ca_fingerprint()
         self._http = self._create_bounded_client()
+        self._retired_clients: list[BoundedClient] = []
 
     @property
     def auth(self) -> KubeAuthMaterial:
@@ -75,10 +80,10 @@ class KubernetesClient:
     async def _ensure_current_client(self) -> BoundedClient:
         current_fp = self._auth.ca_fingerprint()
         if current_fp != self._ca_fingerprint:
-            old_client = self._http
+            new_client = self._create_bounded_client()
+            self._retired_clients.append(self._http)
+            self._http = new_client
             self._ca_fingerprint = current_fp
-            self._http = self._create_bounded_client()
-            await old_client.aclose()
         return self._http
 
     def _dynamic_headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -201,13 +206,29 @@ class KubernetesClient:
         *,
         params: Mapping[str, Any] | None = None,
     ) -> AsyncIterator[httpx.Response]:
-        """Open a streaming GET response for live pod logs."""
+        """Open a streaming GET response with unbounded read timeout for SSE pod logs."""
 
         client = await self._ensure_current_client()
         req_headers = self._dynamic_headers({"Accept": "text/plain"})
-        async with client.stream("GET", path, params=params, headers=req_headers) as response:
-            self._raise_for_http_status(response)
-            yield response
+        t = self._settings.request_timeout_seconds
+        stream_timeout = httpx.Timeout(connect=t, read=None, write=t, pool=t)
+        try:
+            async with client.stream(
+                "GET",
+                path,
+                params=params,
+                headers=req_headers,
+                timeout=stream_timeout,
+            ) as response:
+                self._raise_for_http_status(response)
+                yield response
+        except httpx.TimeoutException as exc:
+            raise KubeUpstreamError("Kubernetes log stream timed out", status_code=504) from exc
+        except httpx.HTTPError as exc:
+            raise KubeUpstreamError(
+                f"Kubernetes log stream failed ({type(exc).__name__})",
+                status_code=502,
+            ) from exc
 
     @staticmethod
     def _raise_for_http_status(response: httpx.Response) -> None:
@@ -228,9 +249,14 @@ class KubernetesClient:
         )
 
     async def aclose(self) -> None:
-        """Close the HTTP client and clean up any transient mTLS temp files."""
+        """Close active and retired HTTP clients and clean up transient mTLS files."""
 
+        retired = list(self._retired_clients)
+        self._retired_clients.clear()
         try:
             await self._http.aclose()
+            for old_client in retired:
+                with contextlib.suppress(Exception):
+                    await old_client.aclose()
         finally:
             self._auth.close()

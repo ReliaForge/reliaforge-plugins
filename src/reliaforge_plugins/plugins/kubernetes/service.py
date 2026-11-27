@@ -21,6 +21,7 @@ from reliaforge_plugins._shared.sse import format_sse_event
 
 from .auth import KubeConfigError, load_kube_auth
 from .client import (
+    KubeAuditUnavailableError,
     KubeError,
     KubeNotConfiguredError,
     KubePolicyError,
@@ -805,6 +806,7 @@ class KubernetesService:
             count_val = raw.get("count") if raw.get("count") is not None else series.get("count")
             last_seen = (
                 raw.get("lastTimestamp")
+                or series.get("lastObservedTime")
                 or raw.get("eventTime")
                 or meta.get("creationTimestamp")
                 or ""
@@ -897,13 +899,17 @@ class KubernetesService:
         safe_ns = validate_k8s_segment(namespace, "namespace")
         safe_pod = validate_k8s_segment(pod, "pod")
         safe_container = validate_k8s_segment(container, "container") if container else None
+        resolved_container = safe_container or await self._resolve_default_container(
+            safe_ns,
+            safe_pod,
+        )
         params: dict[str, Any] = {
             "follow": "true",
             "tailLines": tail_lines,
             "previous": "true" if previous else "false",
         }
-        if safe_container:
-            params["container"] = safe_container
+        if resolved_container:
+            params["container"] = resolved_container
 
         try:
             async with self.client.stream_lines(
@@ -913,8 +919,11 @@ class KubernetesService:
                 async for line in resp.aiter_lines():
                     yield format_sse_event(json.dumps({"line": line}), event="log")
             yield format_sse_event("{}", event="end")
-        except KubeError as exc:
-            yield format_sse_event(json.dumps({"reason": str(exc)}), event="error")
+        except (KubeError, httpx.HTTPError) as exc:
+            reason = (
+                str(exc) if isinstance(exc, KubeError) else f"stream error ({type(exc).__name__})"
+            )
+            yield format_sse_event(json.dumps({"reason": reason}), event="error")
 
     async def _resolve_default_container(self, namespace: str, pod: str) -> str:
         try:
@@ -943,6 +952,8 @@ class KubernetesService:
         safe_name = validate_k8s_segment(req.name, "resource name")
         canonical_kind = _canonical_resource_kind(req.kind)
         target = f"{canonical_kind}/{safe_ns}/{safe_name}"
+        if len(target) > 256:
+            raise KubeValidationError("audit target exceeds maximum length of 256 characters")
 
         self._ensure_configured_and_writable()
         recorder = self._require_recorder()
@@ -1032,6 +1043,22 @@ class KubernetesService:
         )
 
         try:
+            await recorder.record(
+                AuditRecordInput(
+                    plugin_id="kubernetes",
+                    actor=actor,
+                    action=intent.action_id,
+                    target=pending.target,
+                    risk=intent.risk,
+                    outcome="started",
+                    reason=f"Starting {intent.action_id} on {pending.target}",
+                    metadata={"namespace": pending.namespace, "kind": pending.kind},
+                )
+            )
+        except Exception as exc:
+            raise KubeAuditUnavailableError("audit_unavailable") from exc
+
+        try:
             details = await self._dispatch_k8s_mutation(pending)
         except KubeError as exc:
             await recorder.record(
@@ -1110,18 +1137,28 @@ class KubernetesService:
             "GET",
             f"/apis/batch/v1/namespaces/{ns}/cronjobs/{name}",
         )
-        job_spec = _submap(_submap(_submap(cronjob, "spec"), "jobTemplate"), "spec")
+        job_template = _submap(_submap(cronjob, "spec"), "jobTemplate")
+        template_meta = _submap(job_template, "metadata")
+        template_labels = {str(k): str(v) for k, v in _submap(template_meta, "labels").items()}
+        template_annotations = {
+            str(k): str(v) for k, v in _submap(template_meta, "annotations").items()
+        }
+        template_annotations["cronjob.kubernetes.io/instantiate"] = "manual"
+        job_metadata: dict[str, Any] = {
+            "generateName": f"{name}-manual-",
+            "namespace": ns,
+            "annotations": template_annotations,
+        }
+        if template_labels:
+            job_metadata["labels"] = template_labels
+        job_spec = _submap(job_template, "spec")
         created = await self.client.request_json(
             "POST",
             f"/apis/batch/v1/namespaces/{ns}/jobs",
             json_body={
                 "apiVersion": "batch/v1",
                 "kind": "Job",
-                "metadata": {
-                    "generateName": f"{name}-manual-",
-                    "namespace": ns,
-                    "annotations": {"cronjob.kubernetes.io/instantiate": "manual"},
-                },
+                "metadata": job_metadata,
                 "spec": dict(job_spec),
             },
         )

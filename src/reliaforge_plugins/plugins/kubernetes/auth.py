@@ -63,12 +63,10 @@ class KubeAuthMaterial:
             return None
         return (stat.st_mtime_ns, stat.st_size)
 
-    def build_ssl_context(self) -> ssl.SSLContext | bool:
-        """Construct an SSLContext supporting custom CA and mTLS client certificates."""
+    def build_ssl_context(self) -> ssl.SSLContext:
+        """Construct an SSLContext supporting custom CA, insecure TLS, and mTLS client certs."""
 
         if not self.verify_tls:
-            if self.client_cert_file is None:
-                return False
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
@@ -88,8 +86,8 @@ class KubeAuthMaterial:
             )
         return ctx
 
-    def websocket_ssl(self, ws_url: str) -> ssl.SSLContext | bool | None:
-        """Return SSL argument only for wss:// URLs (websockets rejects ssl= on ws://)."""
+    def websocket_ssl(self, ws_url: str) -> ssl.SSLContext | None:
+        """Return an SSLContext only for wss:// URLs (websockets rejects ssl= on ws://)."""
 
         if not ws_url.startswith("wss://"):
             return None
@@ -123,15 +121,15 @@ def _resolve_kube_path(raw_path: object, base_dir: Path) -> Path | None:
 
 def _find_named_section(
     entries: object,
-    target_name: str | None,
+    target_name: str,
     section_key: str,
 ) -> Mapping[str, Any] | None:
-    if not isinstance(entries, list):
+    if not target_name or not isinstance(entries, list):
         return None
     for item in entries:
         if not isinstance(item, Mapping):
             continue
-        if target_name and item.get("name") != target_name:
+        if item.get("name") != target_name:
             continue
         section = item.get(section_key)
         if isinstance(section, Mapping):
@@ -141,26 +139,33 @@ def _find_named_section(
 
 def _select_kubeconfig_context(
     raw: Mapping[str, Any],
+    *,
+    context_override: str = "",
 ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
     contexts = raw.get("contexts")
     clusters = raw.get("clusters")
     if not isinstance(contexts, list) or not isinstance(clusters, list):
         raise KubeConfigError("kubeconfig missing contexts or clusters")
 
-    current_name = str(raw.get("current-context") or "").strip() or None
-    selected_context = _find_named_section(contexts, current_name, "context")
+    selected_name = context_override.strip() or str(raw.get("current-context") or "").strip()
+    if not selected_name:
+        raise KubeConfigError("kubeconfig current-context is empty and no context was configured")
+    selected_context = _find_named_section(contexts, selected_name, "context")
     if selected_context is None:
-        raise KubeConfigError("kubeconfig current-context not found")
+        raise KubeConfigError(f"kubeconfig context not found: {selected_name}")
 
-    cluster_name = str(selected_context.get("cluster") or "")
+    cluster_name = str(selected_context.get("cluster") or "").strip()
     cluster_obj = _find_named_section(clusters, cluster_name, "cluster")
     if cluster_obj is None:
         raise KubeConfigError("kubeconfig cluster entry not found")
 
-    user_name = str(selected_context.get("user") or "")
-    user_obj = (
-        _find_named_section(raw.get("users"), user_name, "user") if user_name else None
-    ) or {}
+    user_name = str(selected_context.get("user") or "").strip()
+    user_obj: Mapping[str, Any] = {}
+    if user_name:
+        found_user = _find_named_section(raw.get("users"), user_name, "user")
+        if found_user is None:
+            raise KubeConfigError("kubeconfig user entry not found")
+        user_obj = found_user
     return cluster_obj, user_obj
 
 
@@ -217,7 +222,7 @@ def _load_from_kubeconfig(
     if not isinstance(parsed, Mapping):
         raise KubeConfigError("kubeconfig root must be a mapping")
 
-    cluster, user = _select_kubeconfig_context(parsed)
+    cluster, user = _select_kubeconfig_context(parsed, context_override=settings.context)
     if "exec" in user or "auth-provider" in user:
         raise UnsupportedKubeAuthError(
             "kubeconfig exec-credential and OIDC auth providers are not supported"

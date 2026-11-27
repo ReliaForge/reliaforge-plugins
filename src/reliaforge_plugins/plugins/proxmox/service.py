@@ -56,6 +56,10 @@ class ProxmoxPolicyError(PermissionError):
     """Raised when read_only or VMID allowlists reject an operation."""
 
 
+class ProxmoxAuditUnavailableError(RuntimeError):
+    """Raised when fail-closed audit persistence fails before upstream mutation."""
+
+
 @dataclass(frozen=True)
 class _PendingProxmoxAction:
     action_id: ProxmoxActionId
@@ -591,6 +595,8 @@ class ProxmoxService:
 
         safe_node = validate_node_name(node)
         target = f"{safe_node}/{kind}/{vmid}"
+        if len(target) > 256:
+            raise ProxmoxValidationError("audit target exceeds maximum length")
         self._ensure_configured_and_writable()
         recorder = self._require_recorder()
         await self._enforce_vmid_allowlist(
@@ -650,6 +656,8 @@ class ProxmoxService:
 
         safe_node = validate_node_name(node)
         target = f"{safe_node}/{kind}/{vmid}"
+        if len(target) > 256:
+            raise ProxmoxValidationError("audit target exceeds maximum length")
         self._ensure_configured_and_writable()
         recorder = self._require_recorder()
 
@@ -671,6 +679,22 @@ class ProxmoxService:
             target=target,
             vmid=vmid,
         )
+
+        try:
+            await recorder.record(
+                AuditRecordInput(
+                    plugin_id="proxmox",
+                    actor=actor,
+                    action=intent.action_id,
+                    target=target,
+                    risk=intent.risk,
+                    outcome="started",
+                    reason=f"Starting {intent.action_id} on {target}",
+                    metadata={"node": safe_node, "kind": kind, "vmid": vmid},
+                )
+            )
+        except Exception as exc:
+            raise ProxmoxAuditUnavailableError("audit_unavailable") from exc
 
         try:
             raw_upid = await self.client.post_data(

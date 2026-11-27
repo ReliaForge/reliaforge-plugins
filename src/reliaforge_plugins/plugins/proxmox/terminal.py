@@ -288,18 +288,23 @@ async def handle_lxc_terminal(
 
     try:
         async with sessions.track(websocket, actor=actor, target=target) as session_id:
-            await recorder.record(
-                AuditRecordInput(
-                    plugin_id="proxmox",
-                    actor=actor,
-                    action="lxc.terminal",
-                    target=target,
-                    risk=RiskLevel.SENSITIVE,
-                    outcome="started",
-                    reason=f"Opened LXC terminal session on {target}",
-                    metadata={"node": safe_node, "vmid": vmid},
+            try:
+                await recorder.record(
+                    AuditRecordInput(
+                        plugin_id="proxmox",
+                        actor=actor,
+                        action="lxc.terminal",
+                        target=target,
+                        risk=RiskLevel.SENSITIVE,
+                        outcome="started",
+                        reason=f"Opened LXC terminal session on {target}",
+                        metadata={"node": safe_node, "vmid": vmid},
+                    )
                 )
-            )
+            except Exception:
+                await websocket.send_text(encode_error("audit_unavailable"))
+                await _safe_close_browser(websocket, code=1013, reason="audit_unavailable")
+                return
             pve_ws = None
             try:
                 pve_ws = await _handshake_pve_websocket(
