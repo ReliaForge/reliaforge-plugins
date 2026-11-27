@@ -32,10 +32,11 @@ python -m pip install "reliaforge-plugins[all]"
 
 ```env
 RELIAFORGE_OPS_AUDIT_DB_PATH=/var/lib/reliaforge/audit.sqlite3
-RELIAFORGE_PROXMOX_BASE_URL=https://proxmox.example.com:8006
-RELIAFORGE_PROXMOX_API_TOKEN=example-token-placeholder
-RELIAFORGE_ARGOCD_URL=https://argocd.example.com
-RELIAFORGE_ARGOCD_API_TOKEN=example-token-placeholder
+RELIAFORGE_PROXMOX_API_URL=https://proxmox.example.com:8006/api2/json
+RELIAFORGE_PROXMOX_TOKEN_ID=example-auditor@pve!reliaforge
+RELIAFORGE_PROXMOX_TOKEN_SECRET=example-token-placeholder
+RELIAFORGE_GITOPS_ARGOCD_ARGOCD_URL=https://argocd.example.com
+RELIAFORGE_GITOPS_ARGOCD_API_TOKEN=example-token-placeholder
 ```
 
 ## 开发与验证

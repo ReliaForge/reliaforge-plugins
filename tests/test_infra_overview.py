@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import time
 from pathlib import Path
@@ -281,7 +280,15 @@ def test_infra_overview_with_all_providers_and_optional_stop(
     tmp_path: Path,
 ) -> None:
     _configure_overview_env(monkeypatch)
-    stub_root = _write_stub_providers(tmp_path, include_obs_and_argo=False)
+    isolated_root = tmp_path / "all_providers_plugins"
+    isolated_root.mkdir()
+    for name in ("infra_overview", "observability", "gitops_argocd"):
+        shutil.copytree(
+            PLUGINS_ROOT / name,
+            isolated_root / name,
+            ignore=shutil.ignore_patterns("ui"),
+        )
+    _write_stub_providers(isolated_root, include_obs_and_argo=False)
     monkeypatch.setenv(
         "RELIAFORGE_OBSERVABILITY_ALERTMANAGER_URL", "https://alertmanager.example.com"
     )
@@ -348,7 +355,7 @@ def test_infra_overview_with_all_providers_and_optional_stop(
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
-        plugin_paths=f"{PLUGINS_ROOT}{os.pathsep}{stub_root}",
+        plugin_paths=str(isolated_root),
         plugin_entry_points=False,
         enabled_plugins=[
             "infra_overview",

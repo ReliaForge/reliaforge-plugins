@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -421,12 +420,12 @@ async def test_observability_logs_metrics_alerts_and_silence_workflow(
     deleted_silences: list[str] = []
     handler = _build_full_handler(posted_silences, deleted_silences)
 
-    stub_root = _write_stub_ops_audit(tmp_path)
+    _ = tmp_path
     full_settings = AppSettings(
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
-        plugin_paths=f"{PLUGINS_ROOT}{os.pathsep}{stub_root}",
+        plugin_paths=str(PLUGINS_ROOT),
         plugin_entry_points=False,
         enabled_plugins=["ops_audit", "observability"],
     )
@@ -660,12 +659,12 @@ def test_observability_default_limit_clamp_and_strict_2xx_mutations(
             return httpx.Response(307, headers={"Location": "https://alertmanager.example.com/sso"})
         return httpx.Response(200, json=[])
 
-    stub_root = _write_stub_ops_audit(tmp_path)
+    _ = tmp_path
     settings = AppSettings(
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
-        plugin_paths=f"{PLUGINS_ROOT}{os.pathsep}{stub_root}",
+        plugin_paths=str(PLUGINS_ROOT),
         plugin_entry_points=False,
         enabled_plugins=["ops_audit", "observability"],
     )

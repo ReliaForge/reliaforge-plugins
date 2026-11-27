@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -348,13 +347,13 @@ def test_gitops_argocd_fail_closed_audit_and_guarded_actions_with_prune_false(
             assert res.status_code == 503
             assert res.json()["detail"] == "audit_unavailable"
 
-    # 2) With ops_audit -> allowlist, IntentStore binding, prune=False, and audit
-    stub_root = _write_stub_ops_audit(tmp_path)
+    # 2) With real ops_audit -> allowlist, IntentStore binding, prune=False, and audit
+    _ = tmp_path
     dev_settings = AppSettings(
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
-        plugin_paths=f"{PLUGINS_ROOT}{os.pathsep}{stub_root}",
+        plugin_paths=str(PLUGINS_ROOT),
         plugin_entry_points=False,
         enabled_plugins=["ops_audit", "gitops_argocd"],
     )
