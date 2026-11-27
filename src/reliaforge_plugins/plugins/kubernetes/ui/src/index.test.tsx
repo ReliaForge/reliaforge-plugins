@@ -8,13 +8,15 @@ describe("kubernetes plugin UI", () => {
     resetTestSdk()
   })
 
-  it("exports valid v1 plugin descriptor", () => {
+  it("exports valid v1 plugin descriptor with meta", () => {
     expect(plugin.apiVersion).toBe("v1")
     expect(plugin.id).toBe("kubernetes")
+    expect(plugin.meta?.name).toBe("Kubernetes")
+    expect(plugin.meta?.nameZh).toBe("Kubernetes")
     expect(plugin.routes).toHaveLength(1)
   })
 
-  it("renders cluster nodes, workloads manifest & Argo CD action warning, pod SSE logs & exec, network & events", async () => {
+  it("folds single node into StatGrid, renders Sheet inspect flows, highlights pod restarts, and loads network/events", async () => {
     const apiFetch = vi.fn(async (path: string, options?: { method?: string }) => {
       if (path === "/plugins/kubernetes/summary") {
         return {
@@ -65,7 +67,7 @@ describe("kubernetes plugin UI", () => {
           kind: "Deployment",
           namespace: "default",
           name: "web",
-          redacted_fields: ["metadata.annotations.last-applied"],
+          redacted_fields: ["metadata.managedFields", "data.tls.key"],
           manifest: { metadata: { name: "web" } },
         }
       }
@@ -88,7 +90,7 @@ describe("kubernetes plugin UI", () => {
               name: "web-abc",
               phase: "Running",
               ready: "1/1",
-              restarts: 0,
+              restarts: 25,
               node_name: "node-01",
               pod_ip: "198.51.100.20",
               containers: ["app"],
@@ -125,21 +127,30 @@ describe("kubernetes plugin UI", () => {
     const Page = plugin.routes![0].element
     render(<Page pluginId="kubernetes" />)
 
-    expect(await screen.findByTestId("k8s-nodes-grid")).toHaveTextContent("node-01")
+    const countsBar = await screen.findByTestId("k8s-counts-bar")
+    expect(countsBar).toContainElement(screen.getByTestId("k8s-nodes-grid"))
+    expect(countsBar).toHaveTextContent("node-01")
+
     expect(await screen.findByTestId("k8s-workloads-table")).toHaveTextContent("Argo CD: web-app")
 
-    fireEvent.click(screen.getByText("Manifest"))
-    expect(await screen.findByTestId("k8s-manifest-drawer")).toHaveTextContent("Redacted sensitive fields")
-    fireEvent.click(screen.getByText("Close"))
+    fireEvent.click(screen.getByRole("button", { name: "Manifest" }))
+    const manifestSheet = await screen.findByTestId("k8s-manifest-drawer")
+    expect(manifestSheet).toHaveTextContent("managedFields hidden")
+    expect(manifestSheet).toHaveTextContent("Redacted sensitive fields: data.tls.key")
+    fireEvent.click(screen.getByRole("button", { name: "Close" }))
 
-    fireEvent.click(screen.getByText("Restart"))
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: "Restart" }))
     expect(await screen.findByRole("dialog")).toHaveTextContent("managed by Argo CD (web-app)")
     fireEvent.click(screen.getByText("Cancel"))
 
     fireEvent.click(screen.getByRole("tab", { name: "Pods" }))
-    expect(await screen.findByTestId("k8s-pods-table")).toHaveTextContent("web-abc")
+    const podsTable = await screen.findByTestId("k8s-pods-table")
+    expect(podsTable).toHaveTextContent("web-abc")
+    const restartsBadge = screen.getByText("25")
+    expect(restartsBadge).toHaveClass("text-danger-ink")
 
-    fireEvent.click(screen.getByText("Logs"))
+    fireEvent.click(screen.getByRole("button", { name: "Logs" }))
     const logViewer = await screen.findByTestId("log-viewer")
     expect(logViewer).toHaveAttribute(
       "data-stream-url",
@@ -147,12 +158,13 @@ describe("kubernetes plugin UI", () => {
     )
     expect(screen.getByTestId("parsed-sse-sample")).toHaveTextContent("parsed-sse-line")
 
-    fireEvent.click(screen.getByText("Exec"))
+    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }))
     const terminal = await screen.findByTestId("terminal-pane")
     expect(terminal).toHaveAttribute(
       "data-ws-url",
       "ws://127.0.0.1/api/v1/plugins/kubernetes/ws/pods/default/web-abc/exec?container=app&shell=%2Fbin%2Fsh",
     )
+    fireEvent.click(screen.getByRole("button", { name: "Close" }))
 
     fireEvent.click(screen.getByRole("tab", { name: "Network & Storage" }))
     expect(await screen.findByTestId("k8s-httproutes-table")).toHaveTextContent("web.example.com")
@@ -228,7 +240,8 @@ describe("kubernetes plugin UI", () => {
     const nodesGrid = await screen.findByTestId("k8s-nodes-grid")
     expect(nodesGrid).toHaveTextContent("No metrics")
 
-    fireEvent.click(await screen.findByRole("button", { name: "Scale" }))
+    fireEvent.click(await screen.findByRole("button", { name: "More actions" }))
+    fireEvent.click(screen.getByRole("menuitem", { name: "Scale" }))
     const scaleInput = await screen.findByLabelText("Target replicas")
     fireEvent.change(scaleInput, { target: { value: "" } })
     fireEvent.click(screen.getByRole("button", { name: "Preview Scale" }))

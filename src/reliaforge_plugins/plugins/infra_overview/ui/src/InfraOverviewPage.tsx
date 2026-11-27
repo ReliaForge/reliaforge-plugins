@@ -1,47 +1,139 @@
 import {
   Badge,
   Button,
-  Card,
-  CardContent,
-  CardHeader,
   PageHeader,
   PluginLink,
+  RelativeTime,
   StatePanel,
+  StatGrid,
+  StatTile,
+  Status,
   apiFetch,
   useLocale,
   type PluginPageProps,
   type PluginWidgetProps,
+  type SdkLocale,
 } from "@reliaforge/plugin-sdk"
 import {
-  Activity,
+  AlertTriangle,
   ArrowRight,
   Boxes,
+  CornerDownRight,
   ExternalLink,
-  GitBranch,
-  Layers,
   RefreshCw,
   Search,
   Server,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
-import { getInfraCopy } from "./i18n"
-import type { InfraSnapshotResponse } from "./types"
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
+import { useNavigate } from "react-router-dom"
+import { getInfraCopy, type InfraCopy } from "./i18n"
+import type {
+  AttentionItem,
+  CatalogItem,
+  InfraSnapshotResponse,
+  ProviderSummary,
+  RecentAuditItem,
+  TopologyGuest,
+  TopologyHost,
+} from "./types"
 
-function statusTone(status: string): "success" | "warning" | "danger" | "neutral" {
-  if (status === "healthy" || status === "online" || status === "running") return "success"
-  if (status === "degraded") return "warning"
-  if (status === "unavailable" || status === "offline" || status === "stopped") return "neutral"
-  if (status === "error" || status === "failed") return "danger"
-  return "neutral"
+function pctToneClass(ratio: number): string {
+  if (ratio >= 0.9) return "bg-danger"
+  if (ratio >= 0.8) return "bg-warning"
+  return "bg-accent"
 }
 
-const WORKSPACE_PLUGINS = new Set([
-  "proxmox",
-  "kubernetes",
-  "observability",
-  "gitops_argocd",
-  "ops_audit",
-])
+function formatRatioPct(ratio: number | null | undefined): string {
+  if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return "—"
+  return `${(ratio * 100).toFixed(0)}%`
+}
+
+function formatProviderMetrics(provider: ProviderSummary, locale: SdkLocale, copy: InfraCopy): string {
+  if (provider.status === "unavailable") return copy.unavailable
+  const m = provider.metrics
+  if (!m) return provider.summary
+
+  if (provider.id === "proxmox" && "nodes" in m && "guests" in m) {
+    const nWord = m.nodes === 1 ? copy.nodeWord : copy.nodesWord
+    const gWord = m.guests === 1 ? copy.guestWord : copy.guestsWord
+    return locale === "zh"
+      ? `${m.nodes} ${nWord} · ${m.guests} ${gWord}`
+      : `${m.nodes} ${nWord} · ${m.guests} ${gWord}`
+  }
+  if (provider.id === "kubernetes" && "nodes_total" in m && "pods_total" in m) {
+    return `${m.nodes_ready}/${m.nodes_total} ${copy.nodesWord} · ${m.pods_running}/${m.pods_total} ${copy.podsWord}`
+  }
+  if (provider.id === "observability" && "firing" in m) {
+    return locale === "zh"
+      ? `${m.firing} 触发中 · ${m.silenced ?? 0} ${copy.silencedWord}`
+      : `${m.firing} firing · ${m.silenced ?? 0} ${copy.silencedWord}`
+  }
+  if (provider.id === "gitops_argocd" && "total" in m) {
+    return locale === "zh"
+      ? `${m.synced}/${m.total} 已同步 · ${m.healthy}/${m.total} ${copy.healthyWord}`
+      : `${m.synced}/${m.total} synced · ${m.healthy}/${m.total} ${copy.healthyWord}`
+  }
+  if (provider.id === "ops_audit" && "entries_24h" in m) {
+    return locale === "zh"
+      ? `24h ${m.entries_24h} 条操作 · ${m.failed_24h ?? 0} 失败`
+      : `${m.entries_24h} in 24h · ${m.failed_24h ?? 0} failed`
+  }
+  return provider.summary
+}
+
+function attentionKindLabel(kind: string, copy: InfraCopy): string {
+  if (kind === "alert") return copy.attnKindAlert
+  if (kind === "pod_restarts") return copy.attnKindPodRestarts
+  if (kind === "argocd_app") return copy.attnKindArgoApp
+  if (kind === "node_memory") return copy.attnKindNodeMem
+  if (kind === "storage_pool") return copy.attnKindStoragePool
+  return kind
+}
+
+function formatAttentionDetail(item: AttentionItem, locale: SdkLocale): string {
+  if (locale !== "zh") return item.detail
+  if (item.kind === "pod_restarts" && typeof item.count === "number") {
+    const phaseMatch = /\(([^)]+)\)/.exec(item.detail)
+    return phaseMatch ? `${item.count} 次重启 (${phaseMatch[1]})` : `${item.count} 次重启`
+  }
+  if (item.kind === "node_memory") {
+    return item.detail.replace(/\s*memory$/i, " 内存")
+  }
+  if (item.kind === "storage_pool") {
+    return item.detail.replace(/\s*used$/i, " 已用")
+  }
+  return item.detail
+}
+
+function formatCatalogSummary(item: CatalogItem, copy: InfraCopy): string {
+  if (item.summary === "Workload unavailable") return copy.unavailable
+  return item.summary
+}
+
+function activateOnEnterOrSpace(event: KeyboardEvent<HTMLElement>, action?: () => void) {
+  if (!action) return
+  if (event.key !== "Enter" && event.key !== " ") return
+  event.preventDefault()
+  action()
+}
+
+function MiniBar({ label, ratio }: { label: string; ratio: number | null | undefined }) {
+  const pct = ratio !== null && ratio !== undefined && Number.isFinite(ratio)
+    ? Math.max(0, Math.min(100, ratio * 100))
+    : null
+  return (
+    <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums text-muted">
+      <span>{label}</span>
+      <span className="h-1.5 w-12 overflow-hidden rounded-sm bg-neutral-soft">
+        <span
+          className={`block h-full ${pct !== null ? pctToneClass(ratio ?? 0) : "bg-muted/30"}`}
+          style={{ width: `${pct ?? 0}%` }}
+        />
+      </span>
+      <span className="w-8 text-right font-mono text-ink">{formatRatioPct(ratio)}</span>
+    </span>
+  )
+}
 
 export function InfraHealthWidget(_props: PluginWidgetProps) {
   const { locale } = useLocale()
@@ -74,7 +166,7 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
 
   if (error && !snapshot) {
     return (
-      <div className="flex items-center justify-between gap-3 rounded-md border border-danger-ink/20 bg-danger-soft px-3 py-2 text-xs text-danger-ink">
+      <div className="flex items-center justify-between gap-3 rounded-md border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger-ink">
         <span>{error}</span>
         <Button type="button" variant="secondary" size="small" onClick={() => void load()}>
           {copy.widgetRetry}
@@ -91,76 +183,68 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
   const alertsAvailable = snapshot.alerts !== null && providerStatuses.get("observability") !== "unavailable"
 
   return (
-    <div className="space-y-4" data-testid="infra-health-widget">
+    <div className="space-y-3" data-testid="infra-health-widget">
       <div className="flex flex-wrap items-center gap-2">
         {snapshot.providers.map((provider) => (
           <div
             key={provider.id}
-            className="inline-flex items-center gap-2 rounded-md border border-line bg-canvas px-2.5 py-1.5 text-xs"
+            className="inline-flex items-center gap-2 rounded-md border border-line bg-panel-inset px-2.5 py-1.5 text-xs"
           >
-            <span className="font-mono font-semibold text-ink">{provider.id}</span>
-            <Badge tone={statusTone(provider.status)}>{provider.status}</Badge>
-            <span className="text-muted">{provider.summary}</span>
+            <span className="font-medium text-ink">{copy.providerNames[provider.id] ?? provider.id}</span>
+            <Status value={provider.status} />
+            <span className="tabular-nums text-muted">{formatProviderMetrics(provider, locale, copy)}</span>
           </div>
         ))}
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <div className="rounded-md border border-line bg-canvas p-3">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-muted">
-            <Boxes className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            <span>{copy.k8sTile}</span>
-          </div>
-          <p className="mt-1.5 text-sm font-semibold tabular-nums text-ink">
-            {k8sAvailable && snapshot.kubernetes
-              ? copy.k8sDetail
-                  .replace("{nr}", String(snapshot.kubernetes.nodes_ready))
-                  .replace("{nt}", String(snapshot.kubernetes.nodes_total))
-                  .replace("{pr}", String(snapshot.kubernetes.pods_running))
-                  .replace("{pt}", String(snapshot.kubernetes.pods_total))
-                  .replace("{w}", String(snapshot.kubernetes.warning_events))
-              : copy.unavailable}
-          </p>
-        </div>
+      <StatGrid>
+        <StatTile
+          label={copy.k8sTile}
+          value={
+            k8sAvailable && snapshot.kubernetes
+              ? `${snapshot.kubernetes.pods_running} / ${snapshot.kubernetes.pods_total}`
+              : copy.unavailable
+          }
+          detail={
+            k8sAvailable && snapshot.kubernetes
+              ? `${snapshot.kubernetes.nodes_ready}/${snapshot.kubernetes.nodes_total} ${copy.nodesWord} · ${snapshot.kubernetes.warning_events} ${copy.warningsWord}`
+              : undefined
+          }
+        />
+        <StatTile
+          label={copy.argocdTile}
+          value={
+            argocdAvailable && snapshot.argocd
+              ? `${snapshot.argocd.synced} / ${snapshot.argocd.total}`
+              : copy.unavailable
+          }
+          detail={
+            argocdAvailable && snapshot.argocd
+              ? `${snapshot.argocd.healthy}/${snapshot.argocd.total} ${copy.healthyWord}`
+              : undefined
+          }
+        />
+        <StatTile
+          label={copy.alertsTile}
+          value={alertsAvailable && snapshot.alerts ? snapshot.alerts.firing : copy.unavailable}
+          tone={alertsAvailable && (snapshot.alerts?.firing ?? 0) > 0 ? "danger" : "default"}
+          detail={
+            alertsAvailable && snapshot.alerts
+              ? `${snapshot.alerts.silenced} ${copy.silencedWord}`
+              : undefined
+          }
+        />
+      </StatGrid>
 
-        <div className="rounded-md border border-line bg-canvas p-3">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-muted">
-            <GitBranch className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            <span>{copy.argocdTile}</span>
-          </div>
-          <p className="mt-1.5 text-sm font-semibold tabular-nums text-ink">
-            {argocdAvailable && snapshot.argocd
-              ? copy.argocdDetail
-                  .replace("{synced}", String(snapshot.argocd.synced))
-                  .replace("{healthy}", String(snapshot.argocd.healthy))
-                  .replace(/\{total\}/g, String(snapshot.argocd.total))
-              : copy.unavailable}
-          </p>
-        </div>
-
-        <div className="rounded-md border border-line bg-canvas p-3">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-muted">
-            <Activity className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            <span>{copy.alertsTile}</span>
-          </div>
-          <p className="mt-1.5 text-sm font-semibold tabular-nums text-ink">
-            {alertsAvailable && snapshot.alerts
-              ? copy.alertsDetail
-                  .replace("{firing}", String(snapshot.alerts.firing))
-                  .replace("{silenced}", String(snapshot.alerts.silenced))
-              : copy.unavailable}
-          </p>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <span className="font-mono text-[11px] text-muted tabular-nums">
-          {copy.generatedAt}: {snapshot.generated_at}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs text-muted">
+        <span className="inline-flex items-center gap-1.5">
+          <span>{copy.updatedPrefix}</span>
+          <RelativeTime value={snapshot.generated_at} />
         </span>
         <PluginLink
           pluginId="infra_overview"
           to=""
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent hover:underline"
+          className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
         >
           <span>{copy.openWorkspace}</span>
           <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -170,26 +254,387 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
   )
 }
 
+function AttentionStrip({
+  items,
+  locale,
+  copy,
+  onNavigate,
+}: {
+  items: AttentionItem[]
+  locale: SdkLocale
+  copy: InfraCopy
+  onNavigate: (route: string) => void
+}) {
+  if (items.length === 0) return null
+  const hasDanger = items.some((item) => item.severity === "danger")
+
+  return (
+    <section
+      aria-label={copy.attentionHeading}
+      data-testid="infra-attention-strip"
+      className={`overflow-hidden rounded-lg border bg-panel shadow-panel ${
+        hasDanger ? "border-danger/35" : "border-warning/35"
+      }`}
+    >
+      <div
+        className={`flex items-center justify-between gap-2 border-b px-3.5 py-2 text-xs font-semibold ${
+          hasDanger
+            ? "border-danger/20 bg-danger-soft/50 text-danger-ink"
+            : "border-warning/20 bg-warning-soft/55 text-warning-ink"
+        }`}
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{copy.attentionHeading}</span>
+        </span>
+        <span className="tabular-nums">{items.length}</span>
+      </div>
+      <div className="divide-y divide-line">
+        {items.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onNavigate(item.route)}
+            className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Status value={item.severity} variant="badge" label={attentionKindLabel(item.kind, copy)} />
+              <span className="truncate font-mono font-semibold text-ink">{item.target}</span>
+              <span className="truncate text-muted">{formatAttentionDetail(item, locale)}</span>
+            </div>
+            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+          </button>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function GuestRows({
+  guest,
+  copy,
+  onOpenProxmox,
+  onOpenK8s,
+}: {
+  guest: TopologyGuest
+  copy: InfraCopy
+  onOpenProxmox: () => void
+  onOpenK8s: () => void
+}) {
+  const k8sDetail = guest.k8s_node_detail
+  const k8sName = k8sDetail?.name ?? guest.k8s_node
+
+  return (
+    <div className="border-t border-line first:border-t-0">
+      <button
+        type="button"
+        onClick={onOpenProxmox}
+        className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="w-8 shrink-0 font-mono tabular-nums text-muted">{guest.vmid}</span>
+          <Badge tone="neutral">{guest.kind.toUpperCase()}</Badge>
+          <span className="truncate font-medium text-ink">{guest.name}</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-3">
+          {guest.cpu_ratio !== null && guest.cpu_ratio !== undefined ? (
+            <span className="hidden sm:inline-flex">
+              <MiniBar label={copy.hostCpu} ratio={guest.cpu_ratio} />
+            </span>
+          ) : null}
+          {guest.mem_ratio !== null && guest.mem_ratio !== undefined ? (
+            <span className="hidden md:inline-flex">
+              <MiniBar label={copy.hostMem} ratio={guest.mem_ratio} />
+            </span>
+          ) : null}
+          <Status value={guest.status} variant="dot" />
+        </div>
+      </button>
+
+      {k8sName ? (
+        <button
+          type="button"
+          onClick={onOpenK8s}
+          className="flex w-full items-center justify-between gap-3 border-t border-line/60 bg-panel-inset/60 py-1.5 pl-9 pr-3.5 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+            <Boxes className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+            <span className="truncate font-mono font-medium text-ink">{k8sName}</span>
+            {k8sDetail ? (
+              <span className="shrink-0 tabular-nums text-muted">
+                · {k8sDetail.pods_running}/{k8sDetail.pods_total} {copy.podsWord}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-3">
+            {k8sDetail && k8sDetail.cpu_ratio !== null && k8sDetail.cpu_ratio !== undefined ? (
+              <span className="hidden sm:inline-flex">
+                <MiniBar label={copy.hostCpu} ratio={k8sDetail.cpu_ratio} />
+              </span>
+            ) : null}
+            {k8sDetail && k8sDetail.mem_ratio !== null && k8sDetail.mem_ratio !== undefined ? (
+              <span className="hidden md:inline-flex">
+                <MiniBar label={copy.hostMem} ratio={k8sDetail.mem_ratio} />
+              </span>
+            ) : null}
+            {k8sDetail ? (
+              <Status
+                value={k8sDetail.ready ? "online" : "error"}
+                variant="dot"
+                label={k8sDetail.ready ? copy.nodeReady : copy.nodeNotReady}
+              />
+            ) : (
+              <Badge tone="neutral">{copy.k8sNodeTag}</Badge>
+            )}
+          </div>
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
+function TopologyPanel({
+  hosts,
+  copy,
+  onOpenProxmox,
+  onOpenK8s,
+}: {
+  hosts: TopologyHost[]
+  copy: InfraCopy
+  onOpenProxmox: () => void
+  onOpenK8s: () => void
+}) {
+  return (
+    <section
+      className="overflow-hidden rounded-lg border border-line bg-panel shadow-panel lg:col-span-7"
+      data-testid="infra-topology"
+    >
+      <div className="flex items-center justify-between border-b border-line bg-panel-inset px-3.5 py-2">
+        <h2 className="text-xs font-semibold text-ink">{copy.topologyHeading}</h2>
+        <span className="text-xs tabular-nums text-muted">{hosts.length}</span>
+      </div>
+
+      {hosts.length === 0 ? (
+        <p className="px-4 py-8 text-center text-xs text-muted">{copy.topologyEmpty}</p>
+      ) : (
+        <div className="divide-y divide-line">
+          {hosts.map((host) => (
+            <div key={host.host}>
+              <button
+                type="button"
+                onClick={onOpenProxmox}
+                className="flex w-full flex-wrap items-center justify-between gap-2 bg-panel-inset/45 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+              >
+                <div className="flex items-center gap-2">
+                  <Server className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                  <span className="font-mono font-semibold text-ink">{host.host}</span>
+                  <Status value={host.status} variant="dot" />
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <MiniBar label={copy.hostCpu} ratio={host.cpu_ratio} />
+                  <MiniBar label={copy.hostMem} ratio={host.mem_ratio} />
+                </div>
+              </button>
+
+              {host.guests.length > 0 ? (
+                <div>
+                  {host.guests.map((guest) => (
+                    <GuestRows
+                      key={`${guest.kind}-${guest.vmid}`}
+                      guest={guest}
+                      copy={copy}
+                      onOpenProxmox={onOpenProxmox}
+                      onOpenK8s={onOpenK8s}
+                    />
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function CatalogPanel({
+  items,
+  categories,
+  categoryFilter,
+  searchQuery,
+  copy,
+  onCategoryChange,
+  onSearchChange,
+}: {
+  items: CatalogItem[]
+  categories: string[]
+  categoryFilter: string
+  searchQuery: string
+  copy: InfraCopy
+  onCategoryChange: (cat: string) => void
+  onSearchChange: (q: string) => void
+}) {
+  return (
+    <section
+      className="flex flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-panel lg:col-span-5"
+      data-testid="infra-catalog"
+    >
+      <div className="space-y-2 border-b border-line bg-panel-inset px-3.5 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-xs font-semibold text-ink">{copy.catalogHeading}</h2>
+          <div className="flex min-w-[9rem] max-w-[13rem] flex-1 items-center gap-1.5 rounded-md border border-line bg-panel px-2 py-1">
+            <Search className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder={copy.catalogSearch}
+              aria-label={copy.catalogSearch}
+              className="w-full bg-transparent text-xs text-ink placeholder:text-muted focus:outline-none"
+            />
+          </div>
+        </div>
+        {categories.length > 1 ? (
+          <div className="flex flex-wrap gap-1">
+            <button
+              type="button"
+              onClick={() => onCategoryChange("")}
+              className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                categoryFilter === ""
+                  ? "bg-accent-soft text-accent"
+                  : "border border-line bg-panel text-muted hover:text-ink"
+              }`}
+            >
+              {copy.catalogAllCategories}
+            </button>
+            {categories.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => onCategoryChange(cat)}
+                className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  categoryFilter === cat
+                    ? "bg-accent-soft text-accent"
+                    : "border border-line bg-panel text-muted hover:text-ink"
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {items.length === 0 ? (
+        <p className="px-4 py-8 text-center text-xs text-muted">{copy.catalogEmpty}</p>
+      ) : (
+        <div className="divide-y divide-line">
+          {items.map((item) => (
+            <div
+              key={item.id}
+              className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-panel-inset/50"
+            >
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="truncate text-xs font-semibold text-ink">{item.name}</span>
+                  <Badge tone="neutral">{item.category}</Badge>
+                  <Status value={item.status} />
+                </div>
+                <p className="truncate text-[11px] text-muted">{formatCatalogSummary(item, copy)}</p>
+              </div>
+              {item.links.length > 0 ? (
+                <div className="flex shrink-0 items-center gap-1">
+                  {item.links.map((link) => (
+                    <a
+                      key={link.href}
+                      href={link.href}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={link.label}
+                      className="inline-flex h-7 items-center gap-1 rounded border border-line bg-panel px-2 text-[11px] font-medium text-ink transition-colors hover:bg-neutral-soft"
+                    >
+                      <ExternalLink className="h-3 w-3 text-accent" aria-hidden="true" />
+                      <span>{link.label}</span>
+                    </a>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function RecentAuditStrip({ entries, copy }: { entries: RecentAuditItem[]; copy: InfraCopy }) {
+  if (entries.length === 0) return null
+  return (
+    <section
+      className="overflow-hidden rounded-lg border border-line bg-panel shadow-panel"
+      data-testid="infra-recent-audit"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-line bg-panel-inset px-3.5 py-2">
+        <h2 className="text-xs font-semibold text-ink">{copy.recentAuditHeading}</h2>
+        <PluginLink pluginId="ops_audit" to="" className="text-xs font-medium text-accent hover:underline">
+          {copy.viewFullAudit}
+        </PluginLink>
+      </div>
+      <div className="divide-y divide-line">
+        {entries.slice(0, 5).map((entry) => (
+          <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <Status value={entry.status} />
+              <Badge tone="neutral">{entry.plugin_id}</Badge>
+              <span className="font-mono font-medium text-ink">{entry.action_id}</span>
+              <span className="truncate font-mono text-muted">{entry.target}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 text-muted">
+              <span>{entry.actor}</span>
+              <RelativeTime value={entry.occurred_at} />
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function computeHostAverages(topology: TopologyHost[]) {
+  if (topology.length === 0) return null
+  const cpuAvg = topology.reduce((sum, h) => sum + h.cpu_ratio, 0) / topology.length
+  const memAvg = topology.reduce((sum, h) => sum + h.mem_ratio, 0) / topology.length
+  return { cpuAvg, memAvg }
+}
+
 export function InfraOverviewPage(_props: PluginPageProps) {
-  const { locale } = useLocale()
+  const { locale, pathFor } = useLocale()
   const copy = getInfraCopy(locale)
+  const navigate = useNavigate()
 
   const [snapshot, setSnapshot] = useState<InfraSnapshotResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [categoryFilter, setCategoryFilter] = useState("")
   const [searchQuery, setSearchQuery] = useState("")
+  const requestIdRef = useRef(0)
 
   const loadSnapshot = useCallback(async () => {
+    const reqId = ++requestIdRef.current
     setLoading(true)
     setError(null)
     try {
       const payload = await apiFetch<InfraSnapshotResponse>("/plugins/infra_overview/snapshot")
+      if (reqId !== requestIdRef.current) return
       setSnapshot(payload)
     } catch (err) {
+      if (reqId !== requestIdRef.current) return
       setError(err instanceof Error ? err.message : copy.errorFallback)
     } finally {
-      setLoading(false)
+      if (reqId === requestIdRef.current) {
+        setLoading(false)
+      }
     }
   }, [copy.errorFallback])
 
@@ -217,7 +662,7 @@ export function InfraOverviewPage(_props: PluginPageProps) {
   }, [categoryFilter, searchQuery, snapshot?.catalog])
 
   if (loading && !snapshot) {
-    return <StatePanel kind="loading" title={copy.loadingTitle} description={copy.loadingDescription} />
+    return <StatePanel kind="loading" title={copy.loadingTitle} />
   }
 
   if (error && !snapshot) {
@@ -226,354 +671,205 @@ export function InfraOverviewPage(_props: PluginPageProps) {
 
   if (!snapshot) return null
 
-  const providerStatuses = new Map(snapshot.providers.map((p) => [p.id, p.status]))
-  const k8sAvailable = snapshot.kubernetes !== null && providerStatuses.get("kubernetes") !== "unavailable"
-  const argocdAvailable = snapshot.argocd !== null && providerStatuses.get("gitops_argocd") !== "unavailable"
-  const alertsAvailable = snapshot.alerts !== null && providerStatuses.get("observability") !== "unavailable"
+  const providerMap = new Map(snapshot.providers.map((p) => [p.id, p]))
+  const pveProvider = providerMap.get("proxmox")
+  const pveAvailable = pveProvider?.status !== "unavailable" && snapshot.topology.length > 0
+  const k8sAvailable = snapshot.kubernetes !== null && providerMap.get("kubernetes")?.status !== "unavailable"
+  const argocdAvailable = snapshot.argocd !== null && providerMap.get("gitops_argocd")?.status !== "unavailable"
+  const alertsAvailable = snapshot.alerts !== null && providerMap.get("observability")?.status !== "unavailable"
+
+  const attentionItems = snapshot.attention_items ?? []
+  const hasDangerAttention = attentionItems.some((item) => item.severity === "danger")
+  const hostAverages = computeHostAverages(snapshot.topology)
+  const pveMetrics = pveProvider?.metrics
+  const pveCpuDetail = pveMetrics
+    ? `${pveMetrics.vms_running ?? 0}/${pveMetrics.vms_total ?? 0} VM · ${pveMetrics.lxcs_running ?? 0}/${pveMetrics.lxcs_total ?? 0} LXC`
+    : pveProvider ? formatProviderMetrics(pveProvider, locale, copy) : undefined
+  const pveMemDetail = snapshot.topology.length === 1
+    ? snapshot.topology[0].host
+    : snapshot.topology.map((h) => `${h.host} ${(h.mem_ratio * 100).toFixed(0)}%`).join(" · ")
+
+  const go = (route: string) => navigate(pathFor(route))
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-4">
       <PageHeader
-        eyebrow={copy.eyebrow}
         title={copy.title}
-        description={copy.description}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-xs text-muted tabular-nums">
-              {copy.generatedAt}: {snapshot.generated_at}
+        meta={
+          <>
+            {attentionItems.length === 0 ? (
+              <Status value="ok" variant="dot" label={copy.allHealthy} />
+            ) : (
+              <Status
+                value={hasDangerAttention ? "error" : "warning"}
+                variant="badge"
+                label={copy.attentionCount.replace("{n}", String(attentionItems.length))}
+              />
+            )}
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1">
+              <span>{copy.updatedPrefix}</span>
+              <RelativeTime value={snapshot.generated_at} />
             </span>
-            <Button variant="secondary" disabled={loading} onClick={() => void loadSnapshot()}>
-              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-              {copy.refresh}
-            </Button>
-          </div>
+          </>
         }
-      />
-
-      {error ? (
-        <div role="alert" className="rounded-lg border border-danger-ink/20 bg-danger-soft px-4 py-3 text-xs text-danger-ink">
-          {error}
-        </div>
-      ) : null}
-
-      {snapshot.platform_links.length > 0 ? (
-        <section className="space-y-2.5" data-testid="infra-platform-links">
-          <h2 className="text-xs font-bold uppercase tracking-[0.16em] text-muted">
-            {copy.platformLinksHeading}
-          </h2>
-          <div className="flex flex-wrap gap-2">
+        actions={
+          <div className="flex flex-wrap items-center gap-1.5">
             {snapshot.platform_links.map((link) => (
               <a
                 key={link.href}
                 href={link.href}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-md border border-line bg-panel px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
               >
                 <ExternalLink className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                {link.label}
+                <span>{link.label}</span>
               </a>
             ))}
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              disabled={loading}
+              aria-label={copy.refresh}
+              title={copy.refresh}
+              onClick={() => void loadSnapshot()}
+              className="h-8 w-8 p-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+            </Button>
           </div>
-        </section>
+        }
+      />
+
+      {error ? (
+        <div role="alert" className="rounded-lg border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs text-danger-ink">
+          {error}
+        </div>
       ) : null}
 
-      <section className="space-y-2.5" data-testid="infra-providers">
-        <h2 className="text-xs font-bold uppercase tracking-[0.16em] text-muted">
-          {copy.providersHeading}
-        </h2>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {snapshot.providers.map((provider) => {
-            const isAvailable = provider.status !== "unavailable"
-            const inner = (
-              <div
-                className={`flex items-start justify-between gap-2 rounded-lg border border-line bg-panel p-3.5 ${
-                  isAvailable ? "transition-colors hover:bg-neutral-soft/40" : "opacity-75"
-                }`}
-              >
-                <div className="min-w-0">
-                  <p className="font-mono text-xs font-semibold text-ink">{provider.id}</p>
-                  <p className="mt-1 truncate text-xs text-muted">{provider.summary}</p>
-                </div>
-                <Badge tone={statusTone(provider.status)}>{provider.status}</Badge>
-              </div>
-            )
-            return isAvailable && WORKSPACE_PLUGINS.has(provider.id) ? (
-              <PluginLink key={provider.id} pluginId={provider.id} to="" className="block">
-                {inner}
-              </PluginLink>
-            ) : (
-              <div key={provider.id}>{inner}</div>
-            )
-          })}
-        </div>
-      </section>
+      <AttentionStrip items={attentionItems} locale={locale} copy={copy} onNavigate={go} />
 
-      <section className="grid gap-4 md:grid-cols-3" data-testid="infra-summary-tiles">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <span className="text-xs font-semibold text-muted">{copy.k8sTile}</span>
-            {k8sAvailable ? (
-              <PluginLink pluginId="kubernetes" to="" className="text-xs font-semibold text-accent hover:underline">
-                →
-              </PluginLink>
-            ) : null}
-          </CardHeader>
-          <CardContent className="pt-3">
-            {k8sAvailable && snapshot.kubernetes ? (
-              <div className="space-y-1">
-                <p className="text-2xl font-semibold tabular-nums text-ink">
-                  {snapshot.kubernetes.pods_running} / {snapshot.kubernetes.pods_total}
-                </p>
-                <p className="text-xs tabular-nums text-muted">
-                  {copy.k8sDetail
-                    .replace("{nr}", String(snapshot.kubernetes.nodes_ready))
-                    .replace("{nt}", String(snapshot.kubernetes.nodes_total))
-                    .replace("{pr}", String(snapshot.kubernetes.pods_running))
-                    .replace("{pt}", String(snapshot.kubernetes.pods_total))
-                    .replace("{w}", String(snapshot.kubernetes.warning_events))}
-                </p>
-              </div>
-            ) : (
-              <p className="text-xs text-muted">{copy.unavailable}</p>
-            )}
-          </CardContent>
-        </Card>
+      <StatGrid data-testid="infra-summary-tiles">
+        <StatTile
+          label={copy.pveCpuTile}
+          value={pveAvailable && hostAverages ? `${(hostAverages.cpuAvg * 100).toFixed(0)}%` : copy.unavailable}
+          tone={pveAvailable && hostAverages && hostAverages.cpuAvg >= 0.85 ? "warning" : "default"}
+          detail={pveAvailable ? pveCpuDetail : undefined}
+          role={pveAvailable ? "link" : undefined}
+          tabIndex={pveAvailable ? 0 : undefined}
+          onClick={pveAvailable ? () => go("/p/proxmox") : undefined}
+          onKeyDown={pveAvailable ? (e) => activateOnEnterOrSpace(e, () => go("/p/proxmox")) : undefined}
+          className={pveAvailable ? "cursor-pointer transition-colors hover:border-accent/50" : undefined}
+        />
+        <StatTile
+          label={copy.pveMemTile}
+          value={pveAvailable && hostAverages ? `${(hostAverages.memAvg * 100).toFixed(0)}%` : copy.unavailable}
+          tone={
+            pveAvailable && hostAverages
+              ? hostAverages.memAvg >= 0.9
+                ? "danger"
+                : hostAverages.memAvg >= 0.8
+                  ? "warning"
+                  : "default"
+              : "default"
+          }
+          detail={pveAvailable ? pveMemDetail : undefined}
+          role={pveAvailable ? "link" : undefined}
+          tabIndex={pveAvailable ? 0 : undefined}
+          onClick={pveAvailable ? () => go("/p/proxmox") : undefined}
+          onKeyDown={pveAvailable ? (e) => activateOnEnterOrSpace(e, () => go("/p/proxmox")) : undefined}
+          className={pveAvailable ? "cursor-pointer transition-colors hover:border-accent/50" : undefined}
+        />
+        <StatTile
+          label={copy.k8sTile}
+          value={
+            k8sAvailable && snapshot.kubernetes
+              ? `${snapshot.kubernetes.pods_running} / ${snapshot.kubernetes.pods_total}`
+              : copy.unavailable
+          }
+          tone={k8sAvailable && (snapshot.kubernetes?.restarting_pods ?? 0) > 0 ? "warning" : "default"}
+          detail={
+            k8sAvailable && snapshot.kubernetes
+              ? `${snapshot.kubernetes.nodes_ready}/${snapshot.kubernetes.nodes_total} ${copy.nodesWord} · ${
+                  (snapshot.kubernetes.restarting_pods ?? 0) > 0
+                    ? `${snapshot.kubernetes.restarting_pods} ${copy.restartingWord}`
+                    : `${snapshot.kubernetes.warning_events} ${copy.warningsWord}`
+                }`
+              : undefined
+          }
+          role={k8sAvailable ? "link" : undefined}
+          tabIndex={k8sAvailable ? 0 : undefined}
+          onClick={k8sAvailable ? () => go("/p/kubernetes") : undefined}
+          onKeyDown={k8sAvailable ? (e) => activateOnEnterOrSpace(e, () => go("/p/kubernetes")) : undefined}
+          className={k8sAvailable ? "cursor-pointer transition-colors hover:border-accent/50" : undefined}
+        />
+        <StatTile
+          label={copy.argocdTile}
+          value={
+            argocdAvailable && snapshot.argocd
+              ? `${snapshot.argocd.synced} / ${snapshot.argocd.total}`
+              : copy.unavailable
+          }
+          tone={
+            argocdAvailable && snapshot.argocd
+              ? (snapshot.argocd.degraded ?? 0) > 0
+                ? "danger"
+                : (snapshot.argocd.out_of_sync ?? snapshot.argocd.total - snapshot.argocd.synced) > 0
+                  ? "warning"
+                  : "default"
+              : "default"
+          }
+          detail={
+            argocdAvailable && snapshot.argocd
+              ? `${snapshot.argocd.healthy}/${snapshot.argocd.total} ${copy.healthyWord}`
+              : undefined
+          }
+          role={argocdAvailable ? "link" : undefined}
+          tabIndex={argocdAvailable ? 0 : undefined}
+          onClick={argocdAvailable ? () => go("/p/gitops_argocd") : undefined}
+          onKeyDown={argocdAvailable ? (e) => activateOnEnterOrSpace(e, () => go("/p/gitops_argocd")) : undefined}
+          className={argocdAvailable ? "cursor-pointer transition-colors hover:border-accent/50" : undefined}
+        />
+        <StatTile
+          label={copy.alertsTile}
+          value={alertsAvailable && snapshot.alerts ? snapshot.alerts.firing : copy.unavailable}
+          tone={alertsAvailable && (snapshot.alerts?.firing ?? 0) > 0 ? "danger" : "default"}
+          detail={
+            alertsAvailable && snapshot.alerts
+              ? `${snapshot.alerts.silenced} ${copy.silencedWord}${
+                  snapshot.alerts.meta ? ` · ${snapshot.alerts.meta} ${copy.metaWord}` : ""
+                }`
+              : undefined
+          }
+          role={alertsAvailable ? "link" : undefined}
+          tabIndex={alertsAvailable ? 0 : undefined}
+          onClick={alertsAvailable ? () => go("/p/observability") : undefined}
+          onKeyDown={alertsAvailable ? (e) => activateOnEnterOrSpace(e, () => go("/p/observability")) : undefined}
+          className={alertsAvailable ? "cursor-pointer transition-colors hover:border-accent/50" : undefined}
+        />
+      </StatGrid>
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <span className="text-xs font-semibold text-muted">{copy.argocdTile}</span>
-            {argocdAvailable ? (
-              <PluginLink pluginId="gitops_argocd" to="" className="text-xs font-semibold text-accent hover:underline">
-                →
-              </PluginLink>
-            ) : null}
-          </CardHeader>
-          <CardContent className="pt-3">
-            {argocdAvailable && snapshot.argocd ? (
-              <div className="space-y-1">
-                <p className="text-2xl font-semibold tabular-nums text-ink">
-                  {snapshot.argocd.synced} / {snapshot.argocd.total}
-                </p>
-                <p className="text-xs tabular-nums text-muted">
-                  {copy.argocdDetail
-                    .replace("{synced}", String(snapshot.argocd.synced))
-                    .replace("{healthy}", String(snapshot.argocd.healthy))
-                    .replace(/\{total\}/g, String(snapshot.argocd.total))}
-                </p>
-              </div>
-            ) : (
-              <p className="text-xs text-muted">{copy.unavailable}</p>
-            )}
-          </CardContent>
-        </Card>
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
+        <TopologyPanel
+          hosts={snapshot.topology}
+          copy={copy}
+          onOpenProxmox={() => go("/p/proxmox")}
+          onOpenK8s={() => go("/p/kubernetes")}
+        />
+        <CatalogPanel
+          items={filteredCatalog}
+          categories={categories}
+          categoryFilter={categoryFilter}
+          searchQuery={searchQuery}
+          copy={copy}
+          onCategoryChange={setCategoryFilter}
+          onSearchChange={setSearchQuery}
+        />
+      </div>
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <span className="text-xs font-semibold text-muted">{copy.alertsTile}</span>
-            {alertsAvailable ? (
-              <PluginLink pluginId="observability" to="" className="text-xs font-semibold text-accent hover:underline">
-                →
-              </PluginLink>
-            ) : null}
-          </CardHeader>
-          <CardContent className="pt-3">
-            {alertsAvailable && snapshot.alerts ? (
-              <div className="space-y-1">
-                <p className={`text-2xl font-semibold tabular-nums ${snapshot.alerts.firing > 0 ? "text-danger-ink" : "text-ink"}`}>
-                  {snapshot.alerts.firing}
-                </p>
-                <p className="text-xs tabular-nums text-muted">
-                  {copy.alertsDetail
-                    .replace("{firing}", String(snapshot.alerts.firing))
-                    .replace("{silenced}", String(snapshot.alerts.silenced))}
-                </p>
-              </div>
-            ) : (
-              <p className="text-xs text-muted">{copy.unavailable}</p>
-            )}
-          </CardContent>
-        </Card>
-      </section>
-
-      <section className="space-y-3" data-testid="infra-topology">
-        <div className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-accent" aria-hidden="true" />
-          <h2 className="text-sm font-semibold text-ink">{copy.topologyHeading}</h2>
-        </div>
-
-        {snapshot.topology.length === 0 ? (
-          <p className="rounded-lg border border-line bg-panel px-4 py-6 text-center text-xs text-muted">
-            {copy.topologyEmpty}
-          </p>
-        ) : (
-          <div className="grid gap-4 lg:grid-cols-2">
-            {snapshot.topology.map((host) => (
-              <Card key={host.host}>
-                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                  <div className="flex items-center gap-2">
-                    <Server className="h-4 w-4 text-accent" aria-hidden="true" />
-                    <PluginLink pluginId="proxmox" to="" className="font-mono text-sm font-semibold text-ink hover:text-accent">
-                      {host.host}
-                    </PluginLink>
-                  </div>
-                  <div className="flex items-center gap-2 text-xs tabular-nums">
-                    <span className="text-muted">
-                      {copy.hostCpu} {(host.cpu_ratio * 100).toFixed(0)}%
-                    </span>
-                    <span className="text-muted">
-                      {copy.hostMem} {(host.mem_ratio * 100).toFixed(0)}%
-                    </span>
-                    <Badge tone={statusTone(host.status)}>{host.status}</Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-2 pt-3">
-                  {host.guests.map((guest) => (
-                    <div
-                      key={`${guest.kind}-${guest.vmid}`}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-canvas px-3 py-2 text-xs"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-muted tabular-nums">{guest.vmid}</span>
-                        <Badge tone="neutral">{guest.kind.toUpperCase()}</Badge>
-                        <span className="font-medium text-ink">{guest.name}</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {guest.k8s_node ? (
-                          <PluginLink
-                            pluginId="kubernetes"
-                            to=""
-                            className="inline-flex items-center gap-1 rounded border border-line bg-panel px-2 py-0.5 font-mono text-[11px] text-accent hover:underline"
-                          >
-                            {copy.k8sNodeTag}: {guest.k8s_node}
-                          </PluginLink>
-                        ) : null}
-                        <Badge tone={statusTone(guest.status)}>{guest.status}</Badge>
-                      </div>
-                    </div>
-                  ))}
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="space-y-3" data-testid="infra-catalog">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-semibold text-ink">{copy.catalogHeading}</h2>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex flex-wrap gap-1">
-              <button
-                type="button"
-                onClick={() => setCategoryFilter("")}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                  categoryFilter === "" ? "bg-accent-soft text-accent" : "border border-line bg-panel text-muted hover:text-ink"
-                }`}
-              >
-                {copy.catalogAllCategories}
-              </button>
-              {categories.map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setCategoryFilter(cat)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                    categoryFilter === cat ? "bg-accent-soft text-accent" : "border border-line bg-panel text-muted hover:text-ink"
-                  }`}
-                >
-                  {cat}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 py-1">
-              <Search className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={copy.catalogSearch}
-                aria-label={copy.catalogSearch}
-                className="w-44 bg-transparent text-xs text-ink placeholder:text-muted focus:outline-none"
-              />
-            </div>
-          </div>
-        </div>
-
-        {filteredCatalog.length === 0 ? (
-          <p className="rounded-lg border border-line bg-panel px-4 py-6 text-center text-xs text-muted">
-            {copy.catalogEmpty}
-          </p>
-        ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {filteredCatalog.map((item) => (
-              <Card key={item.id}>
-                <CardContent className="space-y-3 py-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-                        {item.category}
-                      </p>
-                      <h3 className="mt-0.5 text-sm font-semibold text-ink">{item.name}</h3>
-                    </div>
-                    <Badge tone={statusTone(item.status)}>{item.status}</Badge>
-                  </div>
-                  <p className="text-xs text-muted">{item.summary}</p>
-                  {item.workload_ref ? (
-                    <p className="truncate font-mono text-[11px] text-muted">{item.workload_ref}</p>
-                  ) : null}
-                  {item.links.length > 0 ? (
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {item.links.map((link) => (
-                        <a
-                          key={link.href}
-                          href={link.href}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 rounded border border-line bg-canvas px-2.5 py-1 text-xs font-medium text-accent hover:underline"
-                        >
-                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                          {link.label}
-                        </a>
-                      ))}
-                    </div>
-                  ) : null}
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="space-y-3" data-testid="infra-recent-audit">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-ink">{copy.recentAuditHeading}</h2>
-          <PluginLink pluginId="ops_audit" to="" className="text-xs font-semibold text-accent hover:underline">
-            {copy.viewFullAudit}
-          </PluginLink>
-        </div>
-        {snapshot.recent_audit.length === 0 ? (
-          <p className="rounded-lg border border-line bg-panel px-4 py-5 text-center text-xs text-muted">
-            {copy.recentAuditEmpty}
-          </p>
-        ) : (
-          <div className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-panel">
-            {snapshot.recent_audit.map((entry) => (
-              <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
-                <div className="flex items-center gap-2">
-                  <Badge tone="neutral">{entry.plugin_id}</Badge>
-                  <span className="font-mono font-semibold text-ink">{entry.action_id}</span>
-                  <span className="font-mono text-muted">{entry.target}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-muted">{entry.actor}</span>
-                  <Badge tone={statusTone(entry.status)}>{entry.status}</Badge>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      <RecentAuditStrip entries={snapshot.recent_audit} copy={copy} />
     </div>
   )
 }

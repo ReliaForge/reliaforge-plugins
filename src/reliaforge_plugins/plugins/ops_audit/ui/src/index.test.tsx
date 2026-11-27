@@ -8,20 +8,22 @@ describe("ops_audit plugin UI", () => {
     resetTestSdk()
   })
 
-  it("exports valid v1 plugin descriptor", () => {
+  it("exports valid v1 plugin descriptor with meta", () => {
     expect(plugin.apiVersion).toBe("v1")
     expect(plugin.id).toBe("ops_audit")
+    expect(plugin.meta?.name).toBe("Audit")
+    expect(plugin.meta?.nameZh).toBe("审计")
     expect(plugin.routes).toHaveLength(1)
     expect(plugin.routes?.[0].path).toBe("")
   })
 
-  it("renders memory fallback warning, summary bar, entries, and inspects detail", async () => {
+  it("renders memory fallback warning, 4 KPI tiles without storage mode, instant toolbar filters, and Sheet detail", async () => {
     const apiFetch = vi.fn(async (path: string) => {
       if (path === "/plugins/ops_audit/summary") {
         return {
           persistent: false,
-          total_entries: 1,
-          last_24h: { total: 1, succeeded: 1, failed: 0, blocked: 0 },
+          total_entries: 5,
+          last_24h: { total: 2, succeeded: 1, failed: 1, blocked: 0 },
         }
       }
       if (path.startsWith("/plugins/ops_audit/entries?")) {
@@ -65,11 +67,39 @@ describe("ops_audit plugin UI", () => {
     render(<Page pluginId="ops_audit" />)
 
     expect(await screen.findByTestId("audit-memory-warning")).toBeInTheDocument()
-    expect(screen.getByTestId("audit-summary-bar")).toHaveTextContent("Memory Fallback")
+    const headerMeta = screen.getByTestId("page-header-meta")
+    expect(headerMeta).toHaveTextContent("24h 2 actions")
+    expect(headerMeta).toHaveTextContent("1 failed")
+
+    const summaryBar = screen.getByTestId("audit-summary-bar")
+    expect(summaryBar).not.toHaveTextContent("Memory Fallback")
+    expect(summaryBar).not.toHaveTextContent("Persistent SQLite")
+    expect(screen.getAllByTestId("stat-tile")).toHaveLength(4)
+
     expect(screen.getByTestId("audit-entries-table")).toHaveTextContent("deployment/default/web")
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Reset" })).toBeNull()
+
+    fireEvent.change(screen.getByLabelText("Plugin"), { target: { value: "kubernetes" } })
+    await waitFor(() => {
+      expect(apiFetch.mock.calls.some(([p]) => String(p).includes("plugin=kubernetes"))).toBe(true)
+    })
+    expect(screen.getByRole("button", { name: "Reset" })).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText("Actor"), { target: { value: "alice" } })
+    await waitFor(() => {
+      expect(apiFetch.mock.calls.some(([p]) => String(p).includes("actor=alice"))).toBe(true)
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }))
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Reset" })).toBeNull()
+    })
 
     fireEvent.click(screen.getByText("deployment/default/web"))
-    expect(await screen.findByTestId("audit-entry-detail")).toHaveTextContent("verified")
+    const sheet = await screen.findByTestId("audit-entry-detail")
+    expect(sheet).toHaveAttribute("role", "dialog")
+    expect(sheet).toHaveTextContent("verified")
   })
 
   it("renders Chinese locale and error retry state", async () => {

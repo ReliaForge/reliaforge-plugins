@@ -1,24 +1,30 @@
 import {
   Badge,
   Button,
-  Card,
-  CardContent,
-  CardHeader,
   ConfirmActionDialog,
   DataTable,
   LogViewer,
   PageHeader,
+  RelativeTime,
+  RowActions,
+  Sheet,
+  Sparkline,
+  StatGrid,
+  StatTile,
   StatePanel,
+  Status,
   apiFetch,
   useLocale,
   type ConfirmActionRequest,
   type DataTableColumn,
   type LogLine,
   type PluginPageProps,
+  type SparklineColor,
+  type StatTileProps,
+  type StatusTone,
 } from "@reliaforge/plugin-sdk"
-import { Activity, BellOff, ExternalLink, FileSearch, LineChart, Plus, RefreshCw, Trash2 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
-import { MetricSparkline } from "./Sparkline"
+import { BellOff, ExternalLink, FileSearch, LineChart, Plus, RefreshCw, Trash2 } from "lucide-react"
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 import { getObservabilityCopy } from "./i18n"
 import type {
   ActionExecuteResponse,
@@ -29,6 +35,7 @@ import type {
   LogLabelValuesResponse,
   LogLabelsResponse,
   LogQueryResponse,
+  MetricCard,
   MetricsSummaryResponse,
   ObservabilityStatusResponse,
   SilenceItem,
@@ -37,23 +44,59 @@ import type {
 
 type ObsTab = "logs" | "metrics" | "alerts"
 
-function backendBadgeTone(health: BackendHealth): "success" | "danger" | "neutral" {
-  if (!health.configured) return "neutral"
-  return health.healthy ? "success" : "danger"
+function isMetaAlert(alert: AlertItem): boolean {
+  return (
+    Boolean(alert.is_meta)
+    || alert.alertname === "Watchdog"
+    || alert.alertname === "InfoInhibitor"
+    || alert.severity.trim().toLowerCase() === "none"
+  )
 }
 
-function metricCardTone(tone: string): "success" | "warning" | "danger" | "neutral" {
-  if (tone === "healthy") return "success"
-  if (tone === "warning") return "warning"
+function connectorDotClass(health: BackendHealth): string {
+  if (!health.configured) return "bg-muted/50"
+  return health.healthy ? "bg-success" : "bg-danger"
+}
+
+function metricTileTone(tone: string): NonNullable<StatTileProps["tone"]> {
   if (tone === "danger" || tone === "critical") return "danger"
-  return "neutral"
+  if (tone === "warning") return "warning"
+  return "default"
 }
 
-function severityTone(severity: string): "danger" | "warning" | "neutral" {
-  const norm = severity.toLowerCase()
-  if (norm === "critical" || norm === "error") return "danger"
-  if (norm === "warning") return "warning"
-  return "neutral"
+function metricSparklineColor(tone: string): SparklineColor {
+  if (tone === "danger" || tone === "critical") return "danger"
+  if (tone === "warning") return "warning"
+  return "accent"
+}
+
+function resolveSeverityStatus(
+  severity: string,
+  copy: ReturnType<typeof getObservabilityCopy>,
+): { tone?: StatusTone; label?: string } {
+  const norm = severity.trim().toLowerCase()
+  if (norm === "critical") return { tone: "danger", label: copy.sevCritical }
+  if (norm === "error") return { tone: "danger" }
+  if (norm === "warning") return { tone: "warning" }
+  if (norm === "info") return { tone: "info", label: copy.sevInfo }
+  if (norm === "none") return { tone: "neutral", label: copy.sevNone }
+  return { tone: "neutral" }
+}
+
+function resolveSilenceStatus(
+  state: string,
+  copy: ReturnType<typeof getObservabilityCopy>,
+): { tone: StatusTone; label: string } {
+  const norm = state.trim().toLowerCase()
+  if (norm === "active") return { tone: "info", label: copy.silenceActive }
+  if (norm === "pending") return { tone: "warning", label: copy.silencePending }
+  return { tone: "neutral", label: copy.silenceExpired }
+}
+
+function formatSeriesRange(card: MetricCard, minLabel: string, maxLabel: string): string | undefined {
+  if (card.series.length === 0) return undefined
+  const values = card.series.map((p) => p.value)
+  return `${minLabel} ${Math.min(...values).toFixed(1)} · ${maxLabel} ${Math.max(...values).toFixed(1)}`
 }
 
 interface PendingActionState {
@@ -72,7 +115,6 @@ export function ObservabilityPage(_props: PluginPageProps) {
   const [statusError, setStatusError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  // Loki explorer state
   const [labelValues, setLabelValues] = useState<Record<string, string[]>>({
     namespace: [],
     app: [],
@@ -89,16 +131,16 @@ export function ObservabilityPage(_props: PluginPageProps) {
   const [logsLoading, setLogsLoading] = useState(false)
   const [logsError, setLogsError] = useState<string | null>(null)
 
-  // Metrics state
   const [metrics, setMetrics] = useState<MetricsSummaryResponse | null>(null)
   const [metricsLoading, setMetricsLoading] = useState(false)
   const [metricsError, setMetricsError] = useState<string | null>(null)
 
-  // Alerts & Silences state
   const [alertsData, setAlertsData] = useState<AlertsResponse | null>(null)
   const [alertsLoading, setAlertsLoading] = useState(false)
   const [alertsError, setAlertsError] = useState<string | null>(null)
+  const [showMetaAlerts, setShowMetaAlerts] = useState(false)
 
+  const [silenceSheetOpen, setSilenceSheetOpen] = useState(false)
   const [matchers, setMatchers] = useState<SilenceMatcher[]>([
     { name: "alertname", value: "", is_regex: false },
   ])
@@ -229,7 +271,15 @@ export function ObservabilityPage(_props: PluginPageProps) {
     }
   }, [loadAlerts, loadLokiLabels, loadMetrics, loadStatus, runLogQuery, status, tab])
 
-  const prefillSilenceFromAlert = useCallback((alert: AlertItem) => {
+  const openBlankSilenceSheet = useCallback(() => {
+    setMatchers([{ name: "alertname", value: "", is_regex: false }])
+    setDurationMinutes(60)
+    setComment("")
+    setFormError(null)
+    setSilenceSheetOpen(true)
+  }, [])
+
+  const openSilenceFromAlert = useCallback((alert: AlertItem) => {
     const nextMatchers: SilenceMatcher[] = [
       { name: "alertname", value: alert.alertname, is_regex: false },
     ]
@@ -237,8 +287,10 @@ export function ObservabilityPage(_props: PluginPageProps) {
       nextMatchers.push({ name: "namespace", value: alert.namespace, is_regex: false })
     }
     setMatchers(nextMatchers)
+    setDurationMinutes(60)
     setComment(`Silence ${alert.alertname}`)
     setFormError(null)
+    setSilenceSheetOpen(true)
   }, [])
 
   const previewCreateSilence = useCallback(async () => {
@@ -279,7 +331,15 @@ export function ObservabilityPage(_props: PluginPageProps) {
     } catch (err) {
       setFormError(err instanceof Error ? err.message : copy.errorFallback)
     }
-  }, [comment, copy.confirmSilenceTitle, copy.errorFallback, copy.validationIncompleteMatcher, copy.validationNeedMatcher, durationMinutes, matchers])
+  }, [
+    comment,
+    copy.confirmSilenceTitle,
+    copy.errorFallback,
+    copy.validationIncompleteMatcher,
+    copy.validationNeedMatcher,
+    durationMinutes,
+    matchers,
+  ])
 
   const previewExpireSilence = useCallback(
     async (silenceId: string) => {
@@ -318,6 +378,7 @@ export function ObservabilityPage(_props: PluginPageProps) {
         return
       }
       setPendingAction(null)
+      setSilenceSheetOpen(false)
       setNotice(`${result.message} (${copy.auditRecorded}: ${result.audit_id})`)
       await loadAlerts()
     } catch (err) {
@@ -334,70 +395,111 @@ export function ObservabilityPage(_props: PluginPageProps) {
     return logResult.entries.map((entry, idx) => ({
       id: `${entry.timestamp}-${idx}`,
       timestamp: entry.timestamp,
-      level: entry.labels?.level,
+      level: entry.labels?.level || entry.labels?.severity,
       source: entry.labels?.pod || entry.labels?.app || entry.labels?.namespace,
       message: entry.line,
     }))
   }, [logResult])
+
+  const allAlerts = useMemo(() => alertsData?.alerts ?? [], [alertsData])
+  const metaCount = useMemo(
+    () => alertsData?.meta_count ?? allAlerts.filter(isMetaAlert).length,
+    [alertsData?.meta_count, allAlerts],
+  )
+  const visibleAlerts = useMemo(
+    () => (showMetaAlerts ? allAlerts : allAlerts.filter((a) => !isMetaAlert(a))),
+    [allAlerts, showMetaAlerts],
+  )
+  const firingCount = useMemo(
+    () => alertsData?.firing_count ?? allAlerts.filter((a) => !isMetaAlert(a) && a.state === "active").length,
+    [alertsData?.firing_count, allAlerts],
+  )
 
   const alertColumns = useMemo<DataTableColumn<AlertItem>[]>(
     () => [
       {
         id: "alertname",
         header: copy.colAlertName,
+        minWidth: "11rem",
+        truncate: true,
         accessor: (row) => row.alertname,
-        cell: (row) => <span className="font-semibold text-ink">{row.alertname}</span>,
+        cell: (row) => (
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="truncate font-medium text-ink">{row.alertname}</span>
+            {isMetaAlert(row) ? <Badge tone="neutral">{copy.systemTag}</Badge> : null}
+          </div>
+        ),
       },
       {
         id: "severity",
         header: copy.colSeverity,
+        width: "6.5rem",
+        nowrap: true,
         accessor: (row) => row.severity,
-        cell: (row) => <Badge tone={severityTone(row.severity)}>{row.severity}</Badge>,
+        cell: (row) => {
+          const resolved = resolveSeverityStatus(row.severity, copy)
+          return <Status value={row.severity} tone={resolved.tone} label={resolved.label} />
+        },
       },
       {
         id: "namespace",
         header: copy.colNamespace,
+        width: "8rem",
+        nowrap: true,
+        hideBelow: "md",
         accessor: (row) => row.namespace,
         cell: (row) => <span className="font-mono text-xs text-muted">{row.namespace || "cluster"}</span>,
       },
       {
         id: "state",
         header: copy.colState,
+        width: "6.5rem",
+        nowrap: true,
         accessor: (row) => row.state,
-        cell: (row) => <Badge tone={row.state === "active" ? "danger" : "neutral"}>{row.state}</Badge>,
+        cell: (row) => <Status value={row.state} tone={isMetaAlert(row) ? "neutral" : undefined} />,
       },
       {
         id: "summary",
         header: copy.colSummary,
+        minWidth: "13rem",
+        truncate: true,
+        hideBelow: "lg",
         accessor: (row) => row.summary,
-        cell: (row) => <span className="text-xs text-ink">{row.summary}</span>,
+        cell: (row) => <span className="text-xs text-muted">{row.summary || "—"}</span>,
       },
       {
         id: "starts_at",
         header: copy.colStartsAt,
-        accessor: (row) => row.starts_at,
+        width: "7rem",
+        nowrap: true,
         numeric: true,
-        cell: (row) => <span className="font-mono text-xs text-muted tabular-nums">{row.starts_at}</span>,
+        hideBelow: "sm",
+        accessor: (row) => row.starts_at,
+        cell: (row) => <RelativeTime value={row.starts_at} className="text-xs text-muted" />,
       },
       {
         id: "actions",
         header: copy.colActions,
+        width: "4rem",
         align: "right",
+        nowrap: true,
+        sticky: "right",
         cell: (row) => (
-          <Button
-            type="button"
-            variant="secondary"
-            size="small"
-            disabled={alertsData?.read_only}
-            onClick={() => prefillSilenceFromAlert(row)}
-          >
-            <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
-            {copy.silenceAction}
-          </Button>
+          <RowActions
+            inline={[
+              {
+                id: "silence",
+                label: copy.silenceAction,
+                icon: <BellOff className="h-3.5 w-3.5" aria-hidden="true" />,
+                disabled: Boolean(alertsData?.read_only),
+                onClick: () => openSilenceFromAlert(row),
+              },
+            ]}
+          />
         ),
       },
     ],
-    [alertsData?.read_only, copy, prefillSilenceFromAlert],
+    [alertsData?.read_only, copy, openSilenceFromAlert],
   )
 
   const silenceColumns = useMemo<DataTableColumn<SilenceItem>[]>(
@@ -405,13 +507,14 @@ export function ObservabilityPage(_props: PluginPageProps) {
       {
         id: "matchers",
         header: copy.colMatchers,
+        minWidth: "12rem",
         accessor: (row) => row.matchers.map((m) => `${m.name}=${m.value}`).join(", "),
         cell: (row) => (
           <div className="flex flex-wrap gap-1">
             {row.matchers.map((m, idx) => (
               <span
                 key={`${m.name}-${idx}`}
-                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink"
+                className="rounded border border-line bg-panel-inset px-1.5 py-0.5 font-mono text-[11px] text-ink whitespace-nowrap"
               >
                 {m.name}
                 {m.is_regex ? "=~" : "="}
@@ -424,43 +527,61 @@ export function ObservabilityPage(_props: PluginPageProps) {
       {
         id: "created_by",
         header: copy.colCreatedBy,
+        width: "7.5rem",
+        nowrap: true,
+        hideBelow: "md",
         accessor: (row) => row.created_by,
         cell: (row) => <span className="text-xs text-ink">{row.created_by}</span>,
       },
       {
         id: "comment",
         header: copy.colComment,
+        minWidth: "10rem",
+        truncate: true,
+        hideBelow: "lg",
         accessor: (row) => row.comment,
-        cell: (row) => <span className="text-xs text-muted">{row.comment}</span>,
+        cell: (row) => <span className="text-xs text-muted">{row.comment || "—"}</span>,
       },
       {
         id: "ends_at",
         header: copy.colEndsAt,
-        accessor: (row) => row.ends_at,
+        width: "7rem",
+        nowrap: true,
         numeric: true,
-        cell: (row) => <span className="font-mono text-xs text-muted tabular-nums">{row.ends_at}</span>,
+        accessor: (row) => row.ends_at,
+        cell: (row) => <RelativeTime value={row.ends_at} className="text-xs text-muted" />,
       },
       {
         id: "state",
         header: copy.colState,
+        width: "6.5rem",
+        nowrap: true,
         accessor: (row) => row.state,
-        cell: (row) => <Badge tone={row.state === "active" ? "warning" : "neutral"}>{row.state}</Badge>,
+        cell: (row) => {
+          const resolved = resolveSilenceStatus(row.state, copy)
+          return <Status value={row.state} tone={resolved.tone} label={resolved.label} />
+        },
       },
       {
         id: "actions",
         header: copy.colActions,
+        width: "4rem",
         align: "right",
+        nowrap: true,
+        sticky: "right",
         cell: (row) => (
-          <Button
-            type="button"
-            variant="danger"
-            size="small"
-            disabled={alertsData?.read_only || row.state === "expired"}
-            onClick={() => void previewExpireSilence(row.id)}
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            {copy.expireAction}
-          </Button>
+          <RowActions
+            inline={[
+              {
+                id: "expire",
+                label: copy.expireAction,
+                icon: <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />,
+                tone: "danger",
+                disabled: Boolean(alertsData?.read_only) || row.state === "expired",
+                onClick: () => void previewExpireSilence(row.id),
+              },
+            ]}
+          />
         ),
       },
     ],
@@ -468,7 +589,7 @@ export function ObservabilityPage(_props: PluginPageProps) {
   )
 
   if (statusLoading && !status) {
-    return <StatePanel kind="loading" title={copy.loadingTitle} description={copy.loadingDescription} />
+    return <StatePanel kind="loading" title={copy.loadingTitle} />
   }
 
   if (statusError && !status) {
@@ -504,11 +625,35 @@ export function ObservabilityPage(_props: PluginPageProps) {
     : null
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <PageHeader
-        eyebrow={copy.eyebrow}
         title={copy.title}
-        description={copy.description}
+        meta={
+          <div className="flex flex-wrap items-center gap-2" data-testid="observability-connectors">
+            {backends.map(({ name, health }, idx) => {
+              const stateText = !health.configured
+                ? copy.statusUnconfigured
+                : health.healthy
+                  ? copy.statusHealthy
+                  : copy.statusDegraded
+              return (
+                <Fragment key={name}>
+                  {idx > 0 ? <span className="text-muted/50" aria-hidden="true">·</span> : null}
+                  <span
+                    title={`${name}: ${stateText}`}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs"
+                  >
+                    <span className={health.configured ? "text-ink" : "text-muted"}>{name}</span>
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${connectorDotClass(health)}`}
+                      aria-label={`${name} ${stateText}`}
+                    />
+                  </span>
+                </Fragment>
+              )
+            })}
+          </div>
+        }
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {(status?.links ?? []).map((link) => (
@@ -517,14 +662,14 @@ export function ObservabilityPage(_props: PluginPageProps) {
                 href={link.href}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex h-10 items-center gap-2 rounded-md border border-line bg-panel px-4 text-sm font-medium text-ink transition-colors hover:bg-neutral-soft"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
               >
-                <ExternalLink className="h-4 w-4" aria-hidden="true" />
-                {link.label}
+                <span>{link.label}</span>
+                <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
               </a>
             ))}
-            <Button variant="secondary" onClick={() => void handleRefreshTab()}>
-              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+            <Button variant="secondary" size="small" disabled={statusLoading} onClick={() => void handleRefreshTab()}>
+              <RefreshCw className={`h-3.5 w-3.5 ${statusLoading ? "animate-spin" : ""}`} aria-hidden="true" />
               {copy.refresh}
             </Button>
           </div>
@@ -532,44 +677,28 @@ export function ObservabilityPage(_props: PluginPageProps) {
       />
 
       {statusError ? (
-        <div role="alert" data-testid="observability-status-error" className="rounded-lg border border-danger-ink/20 bg-danger-soft px-4 py-3 text-xs text-danger-ink">
+        <div role="alert" data-testid="observability-status-error" className="rounded-lg border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs text-danger-ink">
           {statusError}
         </div>
       ) : null}
 
       {notice ? (
-        <div role="status" className="flex items-center justify-between rounded-lg border border-success-ink/20 bg-success-soft px-4 py-2.5 text-xs text-success-ink">
+        <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-success/25 bg-success-soft px-3.5 py-2 text-xs text-success-ink">
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} className="font-semibold hover:underline">
+          <button type="button" onClick={() => setNotice(null)} className="font-medium hover:underline">
             {copy.close}
           </button>
         </div>
       ) : null}
 
-      <section className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-panel px-4 py-3" data-testid="observability-backends">
-        {backends.map(({ name, health }) => (
-          <div key={name} className="flex items-center gap-2 rounded-md border border-line bg-canvas px-3 py-1.5 text-xs">
-            <Activity className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            <span className="font-semibold text-ink">{name}</span>
-            <Badge tone={backendBadgeTone(health)}>
-              {!health.configured
-                ? copy.statusUnconfigured
-                : health.healthy
-                  ? copy.statusHealthy
-                  : copy.statusDegraded}
-            </Badge>
-          </div>
-        ))}
-      </section>
-
-      <div className="flex flex-wrap gap-2 border-b border-line pb-2" role="tablist">
+      <div className="flex items-center gap-1 border-b border-line" role="tablist">
         {(
           [
-            { id: "logs", label: copy.tabLogs, icon: FileSearch },
-            { id: "metrics", label: copy.tabMetrics, icon: LineChart },
-            { id: "alerts", label: copy.tabAlerts, icon: BellOff },
+            { id: "logs", label: copy.tabLogs, icon: FileSearch, hasDot: false },
+            { id: "metrics", label: copy.tabMetrics, icon: LineChart, hasDot: false },
+            { id: "alerts", label: copy.tabAlerts, icon: BellOff, hasDot: firingCount > 0 },
           ] as const
-        ).map(({ id, label, icon: Icon }) => {
+        ).map(({ id, label, icon: Icon, hasDot }) => {
           const active = tab === id
           return (
             <button
@@ -578,14 +707,15 @@ export function ObservabilityPage(_props: PluginPageProps) {
               role="tab"
               aria-selected={active}
               onClick={() => setTab(id)}
-              className={`inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors ${
+              className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
                 active
-                  ? "bg-accent-soft text-accent"
-                  : "text-muted hover:bg-neutral-soft hover:text-ink"
+                  ? "border-accent text-ink"
+                  : "border-transparent text-muted hover:text-ink"
               }`}
             >
               <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-              {label}
+              <span>{label}</span>
+              {hasDot ? <span className="h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" /> : null}
             </button>
           )
         })}
@@ -595,142 +725,116 @@ export function ObservabilityPage(_props: PluginPageProps) {
         !status?.loki.configured ? (
           <StatePanel kind="empty" title={copy.lokiUnconfiguredTitle} description={copy.lokiUnconfiguredDesc} />
         ) : (
-          <div className="space-y-4">
-            <Card>
-              <CardContent className="py-4">
-                <form
-                  className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    void runLogQuery()
-                  }}
+          <div className="space-y-3">
+            <form
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel p-2.5 shadow-panel"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void runLogQuery()
+              }}
+            >
+              {[
+                {
+                  label: copy.labelNamespace,
+                  value: namespaceFilter,
+                  onChange: setNamespaceFilter,
+                  options: labelValues.namespace,
+                },
+                {
+                  label: copy.labelApp,
+                  value: appFilter,
+                  onChange: setAppFilter,
+                  options: labelValues.app,
+                },
+                {
+                  label: copy.labelPod,
+                  value: podFilter,
+                  onChange: setPodFilter,
+                  options: labelValues.pod,
+                },
+                {
+                  label: copy.labelLevel,
+                  value: levelFilter,
+                  onChange: setLevelFilter,
+                  options: ["error", "warn", "info", "debug"],
+                },
+              ].map((item) => (
+                <div
+                  key={item.label}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel-inset px-2 text-xs"
                 >
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.labelNamespace}</span>
-                    <select
-                      aria-label={copy.labelNamespace}
-                      value={namespaceFilter}
-                      onChange={(e) => setNamespaceFilter(e.target.value)}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs text-ink"
-                    >
-                      <option value="">{copy.allValues}</option>
-                      {labelValues.namespace.map((v) => (
-                        <option key={v} value={v}>
-                          {v}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <span className="shrink-0 text-[11px] text-muted">{item.label}</span>
+                  <select
+                    aria-label={item.label}
+                    value={item.value}
+                    onChange={(e) => item.onChange(e.target.value)}
+                    className="max-w-[9rem] bg-transparent text-xs text-ink focus:outline-none"
+                  >
+                    <option value="">{copy.allValues}</option>
+                    {item.options.map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
 
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.labelApp}</span>
-                    <select
-                      aria-label={copy.labelApp}
-                      value={appFilter}
-                      onChange={(e) => setAppFilter(e.target.value)}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs text-ink"
-                    >
-                      <option value="">{copy.allValues}</option>
-                      {labelValues.app.map((v) => (
-                        <option key={v} value={v}>
-                          {v}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+              <div className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel-inset px-2 text-xs">
+                <span className="shrink-0 text-[11px] text-muted">{copy.labelRange}</span>
+                <select
+                  aria-label={copy.labelRange}
+                  value={rangeFilter}
+                  onChange={(e) => setRangeFilter(e.target.value)}
+                  className="bg-transparent text-xs tabular-nums text-ink focus:outline-none"
+                >
+                  {["15m", "1h", "6h", "24h", "7d"].map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.labelPod}</span>
-                    <select
-                      aria-label={copy.labelPod}
-                      value={podFilter}
-                      onChange={(e) => setPodFilter(e.target.value)}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs text-ink"
-                    >
-                      <option value="">{copy.allValues}</option>
-                      {labelValues.pod.map((v) => (
-                        <option key={v} value={v}>
-                          {v}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+              <div className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel-inset px-2 text-xs">
+                <span className="shrink-0 text-[11px] text-muted">{copy.labelLimit}</span>
+                <select
+                  aria-label={copy.labelLimit}
+                  value={limitFilter}
+                  onChange={(e) => setLimitFilter(e.target.value)}
+                  className="bg-transparent text-xs tabular-nums text-ink focus:outline-none"
+                >
+                  {["100", "200", "500"].map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.labelLevel}</span>
-                    <select
-                      aria-label={copy.labelLevel}
-                      value={levelFilter}
-                      onChange={(e) => setLevelFilter(e.target.value)}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs text-ink"
-                    >
-                      <option value="">{copy.allValues}</option>
-                      <option value="error">error</option>
-                      <option value="warn">warn</option>
-                      <option value="info">info</option>
-                      <option value="debug">debug</option>
-                    </select>
-                  </label>
+              <input
+                type="text"
+                aria-label={copy.labelSearch}
+                value={searchFilter}
+                onChange={(e) => setSearchFilter(e.target.value)}
+                placeholder={copy.searchPlaceholder}
+                className="h-8 min-w-[10rem] flex-1 rounded-md border border-line bg-panel-inset px-2.5 text-xs text-ink placeholder:text-muted focus:border-accent focus:outline-none"
+              />
 
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.labelRange}</span>
-                    <select
-                      aria-label={copy.labelRange}
-                      value={rangeFilter}
-                      onChange={(e) => setRangeFilter(e.target.value)}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs text-ink"
-                    >
-                      {["15m", "1h", "6h", "24h", "7d"].map((r) => (
-                        <option key={r} value={r}>
-                          {r}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.labelLimit}</span>
-                    <select
-                      aria-label={copy.labelLimit}
-                      value={limitFilter}
-                      onChange={(e) => setLimitFilter(e.target.value)}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs text-ink"
-                    >
-                      {["100", "200", "500"].map((l) => (
-                        <option key={l} value={l}>
-                          {l}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <div className="flex flex-col gap-2 sm:col-span-2 lg:col-span-6 lg:flex-row lg:items-end">
-                    <label className="flex-1 space-y-1 text-xs">
-                      <span className="font-medium text-muted">{copy.labelSearch}</span>
-                      <input
-                        type="text"
-                        aria-label={copy.labelSearch}
-                        value={searchFilter}
-                        onChange={(e) => setSearchFilter(e.target.value)}
-                        placeholder={copy.searchPlaceholder}
-                        className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-xs text-ink placeholder:text-muted"
-                      />
-                    </label>
-                    <Button type="submit" variant="primary" size="small" disabled={logsLoading}>
-                      {copy.runQuery}
-                    </Button>
-                  </div>
-                </form>
-              </CardContent>
-            </Card>
+              <Button type="submit" variant="primary" size="small" disabled={logsLoading}>
+                {copy.runQuery}
+              </Button>
+            </form>
 
             {logResult?.query ? (
               <div
                 data-testid="generated-logql"
-                className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-canvas px-3.5 py-2 text-xs"
+                className="flex items-center gap-2 rounded-md border border-line bg-panel-inset px-3 py-1.5 text-xs"
               >
-                <span className="font-semibold text-muted">{copy.generatedLogql}:</span>
-                <code className="font-mono text-ink">{logResult.query}</code>
+                <span className="shrink-0 font-medium text-muted">{copy.generatedLogql}</span>
+                <code className="truncate font-mono text-ink" title={logResult.query}>
+                  {logResult.query}
+                </code>
               </div>
             ) : null}
 
@@ -740,6 +844,8 @@ export function ObservabilityPage(_props: PluginPageProps) {
               loading={logsLoading}
               error={logsError}
               emptyMessage={copy.logsEmpty}
+              defaultShowTimestamps
+              defaultWrap
               downloadFileName="observability-loki.log"
             />
           </div>
@@ -752,33 +858,30 @@ export function ObservabilityPage(_props: PluginPageProps) {
         ) : metricsError ? (
           <StatePanel kind="error" title={copy.errorTitle} description={metricsError} onRetry={loadMetrics} />
         ) : metricsLoading && !metrics ? (
-          <StatePanel kind="loading" title={copy.loadingTitle} description={copy.loadingDescription} />
+          <StatePanel kind="loading" title={copy.loadingTitle} />
         ) : (metrics?.cards ?? []).length === 0 ? (
-          <StatePanel kind="empty" title={copy.metricsEmptyTitle} description={copy.metricsEmptyDesc} />
+          <StatePanel kind="empty" title={copy.metricsEmptyTitle} />
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3" data-testid="metrics-cards-grid">
+          <StatGrid data-testid="metrics-cards-grid">
             {(metrics?.cards ?? []).map((card) => (
-              <Card key={card.id}>
-                <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
-                  <div>
-                    <p className="text-xs font-medium text-muted">{card.label}</p>
-                    <p className="mt-1 text-2xl font-semibold tracking-tight tabular-nums text-ink">
-                      {card.value}
-                    </p>
-                  </div>
-                  <Badge tone={metricCardTone(card.tone)}>{card.tone}</Badge>
-                </CardHeader>
-                <CardContent className="pt-4">
-                  <MetricSparkline
-                    points={card.series}
+              <StatTile
+                key={card.id}
+                label={card.label}
+                value={card.value}
+                tone={metricTileTone(card.tone)}
+                detail={formatSeriesRange(card, copy.seriesMin, copy.seriesMax)}
+                chart={
+                  <Sparkline
+                    values={card.series.map((p) => p.value)}
+                    color={metricSparklineColor(card.tone)}
                     label={card.label}
-                    minLabel={copy.seriesMin}
-                    maxLabel={copy.seriesMax}
+                    width={108}
+                    height={32}
                   />
-                </CardContent>
-              </Card>
+                }
+              />
             ))}
-          </div>
+          </StatGrid>
         )
       ) : null}
 
@@ -788,158 +891,218 @@ export function ObservabilityPage(_props: PluginPageProps) {
         ) : alertsError && !alertsData ? (
           <StatePanel kind="error" title={copy.errorTitle} description={alertsError} onRetry={loadAlerts} />
         ) : (
-          <div className="space-y-6">
+          <div className="space-y-5">
             {alertsError ? (
-              <p role="alert" className="rounded-lg border border-danger-ink/20 bg-danger-soft px-4 py-2.5 text-xs text-danger-ink">
+              <p role="alert" className="rounded-lg border border-danger/25 bg-danger-soft px-3.5 py-2 text-xs text-danger-ink">
                 {alertsError}
               </p>
             ) : null}
 
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-ink">{copy.alertsHeading}</h2>
-              {alertsData?.read_only ? <Badge tone="warning">{copy.readOnlyBadge}</Badge> : null}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-ink">{copy.alertsHeading}</h2>
+                {alertsData?.read_only ? <Badge tone="warning">{copy.readOnlyBadge}</Badge> : null}
+              </div>
+
+              <DataTable
+                columns={alertColumns}
+                rows={visibleAlerts}
+                rowKey={(r) => r.fingerprint || `${r.alertname}:${r.starts_at}`}
+                density="compact"
+                searchable
+                searchPlaceholder={copy.searchAlertsPlaceholder}
+                toolbar={
+                  metaCount > 0 ? (
+                    <Button
+                      type="button"
+                      variant={showMetaAlerts ? "secondary" : "ghost"}
+                      size="small"
+                      aria-pressed={showMetaAlerts}
+                      onClick={() => setShowMetaAlerts((prev) => !prev)}
+                      className="h-7 whitespace-nowrap border border-line text-xs"
+                    >
+                      {copy.showSystemAlerts.replace("{count}", String(metaCount))}
+                    </Button>
+                  ) : undefined
+                }
+                loading={alertsLoading}
+                emptyTitle={copy.noAlertsTitle}
+                data-testid="alerts-table"
+              />
             </div>
 
-            <DataTable
-              columns={alertColumns}
-              rows={alertsData?.alerts ?? []}
-              rowKey={(r) => r.fingerprint}
-              loading={alertsLoading}
-              emptyTitle={copy.noAlertsTitle}
-              emptyDescription={copy.noAlertsDesc}
-              data-testid="alerts-table"
-            />
-
-            <h2 className="text-sm font-semibold text-ink">{copy.silencesHeading}</h2>
-
-            <DataTable
-              columns={silenceColumns}
-              rows={alertsData?.silences ?? []}
-              rowKey={(r) => r.id}
-              loading={alertsLoading}
-              emptyTitle={copy.noSilencesTitle}
-              emptyDescription={copy.noSilencesDesc}
-              data-testid="silences-table"
-            />
-
-            <Card>
-              <CardHeader>
-                <h3 className="text-sm font-semibold text-ink">{copy.createSilenceHeading}</h3>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                {formError ? (
-                  <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger-ink">
-                    {formError}
-                  </p>
-                ) : null}
-
-                <div className="space-y-2">
-                  {matchers.map((matcher, idx) => (
-                    <div key={idx} className="grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto] sm:items-center">
-                      <input
-                        type="text"
-                        aria-label={`${copy.matcherName} ${idx + 1}`}
-                        value={matcher.name}
-                        disabled={alertsData?.read_only}
-                        onChange={(e) =>
-                          setMatchers((prev) =>
-                            prev.map((m, i) => (i === idx ? { ...m, name: e.target.value } : m)),
-                          )
-                        }
-                        placeholder={copy.matcherName}
-                        className="rounded-md border border-line bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink"
-                      />
-                      <input
-                        type="text"
-                        aria-label={`${copy.matcherValue} ${idx + 1}`}
-                        value={matcher.value}
-                        disabled={alertsData?.read_only}
-                        onChange={(e) =>
-                          setMatchers((prev) =>
-                            prev.map((m, i) => (i === idx ? { ...m, value: e.target.value } : m)),
-                          )
-                        }
-                        placeholder={copy.matcherValue}
-                        className="rounded-md border border-line bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink"
-                      />
-                      <label className="inline-flex items-center gap-1.5 text-xs text-muted">
-                        <input
-                          type="checkbox"
-                          checked={matcher.is_regex}
-                          disabled={alertsData?.read_only}
-                          onChange={(e) =>
-                            setMatchers((prev) =>
-                              prev.map((m, i) => (i === idx ? { ...m, is_regex: e.target.checked } : m)),
-                            )
-                          }
-                        />
-                        {copy.matcherRegex}
-                      </label>
-                      {matchers.length > 1 ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="small"
-                          disabled={alertsData?.read_only}
-                          onClick={() => setMatchers((prev) => prev.filter((_, i) => i !== idx))}
-                        >
-                          {copy.removeMatcher}
-                        </Button>
-                      ) : null}
-                    </div>
-                  ))}
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="small"
-                    disabled={alertsData?.read_only}
-                    onClick={() => setMatchers((prev) => [...prev, { name: "", value: "", is_regex: false }])}
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    {copy.addMatcher}
-                  </Button>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-[12rem_1fr]">
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.durationMinutes}</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10080}
-                      value={durationMinutes}
-                      disabled={alertsData?.read_only}
-                      onChange={(e) => setDurationMinutes(Number(e.target.value))}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs tabular-nums text-ink"
-                    />
-                  </label>
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-muted">{copy.silenceComment}</span>
-                    <input
-                      type="text"
-                      value={comment}
-                      disabled={alertsData?.read_only}
-                      onChange={(e) => setComment(e.target.value)}
-                      placeholder={copy.silenceCommentPlaceholder}
-                      className="w-full rounded-md border border-line bg-canvas px-2.5 py-2 text-xs text-ink"
-                    />
-                  </label>
-                </div>
-
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-ink">{copy.silencesHeading}</h2>
                 <Button
                   type="button"
-                  variant="primary"
+                  variant="secondary"
                   size="small"
-                  disabled={alertsData?.read_only}
-                  onClick={() => void previewCreateSilence()}
+                  disabled={Boolean(alertsData?.read_only)}
+                  onClick={openBlankSilenceSheet}
                 >
-                  {copy.previewSilenceBtn}
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  {copy.newSilenceBtn}
                 </Button>
-              </CardContent>
-            </Card>
+              </div>
+
+              {(alertsData?.silences ?? []).length === 0 && !alertsLoading ? (
+                <StatePanel
+                  kind="empty"
+                  title={copy.noSilencesTitle}
+                  className="min-h-[8rem] py-5"
+                  action={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="small"
+                      disabled={Boolean(alertsData?.read_only)}
+                      onClick={openBlankSilenceSheet}
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      {copy.newSilenceBtn}
+                    </Button>
+                  }
+                />
+              ) : (
+                <DataTable
+                  columns={silenceColumns}
+                  rows={alertsData?.silences ?? []}
+                  rowKey={(r) => r.id}
+                  density="compact"
+                  loading={alertsLoading}
+                  emptyTitle={copy.noSilencesTitle}
+                  data-testid="silences-table"
+                />
+              )}
+            </div>
           </div>
         )
       ) : null}
+
+      <Sheet
+        open={silenceSheetOpen}
+        onClose={() => setSilenceSheetOpen(false)}
+        title={copy.createSilenceHeading}
+        size="md"
+        data-testid="create-silence-sheet"
+      >
+        <div data-rf-plugin="observability" className="space-y-4">
+          {formError ? (
+            <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger-ink">
+              {formError}
+            </p>
+          ) : null}
+
+          <div className="space-y-2">
+            {matchers.map((matcher, idx) => (
+              <div key={idx} className="grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto] sm:items-center">
+                <input
+                  type="text"
+                  aria-label={`${copy.matcherName} ${idx + 1}`}
+                  value={matcher.name}
+                  disabled={Boolean(alertsData?.read_only)}
+                  onChange={(e) =>
+                    setMatchers((prev) =>
+                      prev.map((m, i) => (i === idx ? { ...m, name: e.target.value } : m)),
+                    )
+                  }
+                  placeholder={copy.matcherName}
+                  className="h-8 rounded-md border border-line bg-panel-inset px-2.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                />
+                <input
+                  type="text"
+                  aria-label={`${copy.matcherValue} ${idx + 1}`}
+                  value={matcher.value}
+                  disabled={Boolean(alertsData?.read_only)}
+                  onChange={(e) =>
+                    setMatchers((prev) =>
+                      prev.map((m, i) => (i === idx ? { ...m, value: e.target.value } : m)),
+                    )
+                  }
+                  placeholder={copy.matcherValue}
+                  className="h-8 rounded-md border border-line bg-panel-inset px-2.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                />
+                <label className="inline-flex items-center gap-1.5 text-xs text-muted">
+                  <input
+                    type="checkbox"
+                    checked={matcher.is_regex}
+                    disabled={Boolean(alertsData?.read_only)}
+                    onChange={(e) =>
+                      setMatchers((prev) =>
+                        prev.map((m, i) => (i === idx ? { ...m, is_regex: e.target.checked } : m)),
+                      )
+                    }
+                  />
+                  {copy.matcherRegex}
+                </label>
+                {matchers.length > 1 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    disabled={Boolean(alertsData?.read_only)}
+                    onClick={() => setMatchers((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    {copy.removeMatcher}
+                  </Button>
+                ) : null}
+              </div>
+            ))}
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              disabled={Boolean(alertsData?.read_only)}
+              onClick={() => setMatchers((prev) => [...prev, { name: "", value: "", is_regex: false }])}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              {copy.addMatcher}
+            </Button>
+          </div>
+
+          <div className="space-y-3">
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-muted">{copy.durationMinutes}</span>
+              <input
+                type="number"
+                min={1}
+                max={10080}
+                value={durationMinutes}
+                disabled={Boolean(alertsData?.read_only)}
+                onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                className="h-8 w-full rounded-md border border-line bg-panel-inset px-2.5 text-xs tabular-nums text-ink focus:border-accent focus:outline-none"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-muted">{copy.silenceComment}</span>
+              <input
+                type="text"
+                value={comment}
+                disabled={Boolean(alertsData?.read_only)}
+                onChange={(e) => setComment(e.target.value)}
+                placeholder={copy.silenceCommentPlaceholder}
+                className="h-8 w-full rounded-md border border-line bg-panel-inset px-2.5 text-xs text-ink placeholder:text-muted focus:border-accent focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+            <Button type="button" variant="secondary" size="small" onClick={() => setSilenceSheetOpen(false)}>
+              {copy.cancelBtn}
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="small"
+              disabled={Boolean(alertsData?.read_only)}
+              onClick={() => void previewCreateSilence()}
+            >
+              {copy.previewSilenceBtn}
+            </Button>
+          </div>
+        </div>
+      </Sheet>
 
       <ConfirmActionDialog
         open={pendingAction !== null}

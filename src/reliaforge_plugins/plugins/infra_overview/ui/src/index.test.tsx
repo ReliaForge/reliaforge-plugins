@@ -1,14 +1,52 @@
-import { fireEvent, render, screen } from "@testing-library/react"
+import { fireEvent, render, screen, within } from "@testing-library/react"
+import { MemoryRouter, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import plugin from "./index"
 import { resetTestSdk } from "./test/setup"
 
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="current-route">{location.pathname}</div>
+}
+
 const mockSnapshot = {
   generated_at: "2026-11-27T12:00:00Z",
   providers: [
-    { id: "proxmox", status: "healthy", summary: "1 node, 2 guests" },
-    { id: "kubernetes", status: "degraded", summary: "1/1 ready, 1 warning" },
-    { id: "observability", status: "unavailable", summary: "not configured" },
+    {
+      id: "proxmox",
+      status: "healthy",
+      summary: "1 node, 2 guests",
+      metrics: { nodes: 1, guests: 2, vms_running: 1, vms_total: 1, lxcs_running: 1, lxcs_total: 1 },
+    },
+    {
+      id: "kubernetes",
+      status: "degraded",
+      summary: "1/1 ready, 1 warning",
+      metrics: { nodes_ready: 1, nodes_total: 1, pods_running: 40, pods_total: 42, warning_events: 1, restarting_pods: 2 },
+    },
+    {
+      id: "observability",
+      status: "unavailable",
+      summary: "not configured",
+    },
+    {
+      id: "gitops_argocd",
+      status: "healthy",
+      summary: "10/10 synced, 10/10 healthy",
+      metrics: { synced: 10, healthy: 10, total: 10, out_of_sync: 0, degraded: 0 },
+    },
+  ],
+  attention_items: [
+    {
+      id: "k8s-pod:default/api-0",
+      source: "kubernetes",
+      severity: "danger" as const,
+      kind: "pod_restarts",
+      target: "default/api-0",
+      count: 25,
+      detail: "25 restarts (CrashLoopBackOff)",
+      route: "/p/kubernetes",
+    },
   ],
   topology: [
     {
@@ -16,12 +54,40 @@ const mockSnapshot = {
       status: "online",
       cpu_ratio: 0.12,
       mem_ratio: 0.5,
-      guests: [{ vmid: 102, kind: "qemu", name: "cluster-01", status: "running", k8s_node: "node-01" }],
+      guests: [
+        {
+          vmid: 102,
+          kind: "qemu",
+          name: "cluster-01",
+          status: "running",
+          cpu_ratio: 0.2,
+          mem_ratio: 0.55,
+          k8s_node: "node-01",
+          k8s_node_detail: {
+            name: "node-01",
+            ready: true,
+            pods_running: 40,
+            pods_total: 42,
+            cpu_ratio: 0.25,
+            mem_ratio: 0.6,
+          },
+        },
+        {
+          vmid: 101,
+          kind: "qemu",
+          name: "fnos-nas",
+          status: "running",
+          cpu_ratio: 0.05,
+          mem_ratio: 0.3,
+          k8s_node: null,
+          k8s_node_detail: null,
+        },
+      ],
     },
   ],
-  kubernetes: { nodes_ready: 1, nodes_total: 1, pods_running: 40, pods_total: 42, warning_events: 1 },
+  kubernetes: { nodes_ready: 1, nodes_total: 1, pods_running: 40, pods_total: 42, warning_events: 1, restarting_pods: 2 },
   alerts: null,
-  argocd: { total: 10, synced: 10, healthy: 10 },
+  argocd: { total: 10, synced: 10, healthy: 10, out_of_sync: 0, degraded: 0 },
   recent_audit: [
     {
       id: "aud-0001",
@@ -41,15 +107,17 @@ const mockSnapshot = {
       status: "healthy",
       summary: "1/1 Ready",
       workload_ref: "Deployment/finance/api",
+      proxmox_vmid: null,
       links: [{ label: "Open", href: "https://app.example.com" }],
     },
     {
-      id: "app-2",
-      name: "Grafana",
-      category: "Observability",
+      id: "fnos-nas",
+      name: "FNOS NAS",
+      category: "Storage",
       status: "healthy",
-      summary: "Dashboards",
-      workload_ref: "Deployment/monitoring/grafana",
+      summary: "QEMU 101 · running",
+      workload_ref: null,
+      proxmox_vmid: 101,
       links: [],
     },
   ],
@@ -61,52 +129,98 @@ describe("infra_overview plugin UI", () => {
     resetTestSdk()
   })
 
-  it("exports both root route and overviewWidgets", () => {
+  it("exports plugin meta, root route, and overviewWidgets", () => {
     expect(plugin.apiVersion).toBe("v1")
     expect(plugin.id).toBe("infra_overview")
+    expect(plugin.meta?.name).toBe("Overview")
+    expect(plugin.meta?.nameZh).toBe("总览")
     expect(plugin.routes).toHaveLength(1)
     expect(plugin.routes?.[0].path).toBe("")
     expect(plugin.overviewWidgets).toHaveLength(1)
     expect(plugin.overviewWidgets?.[0].id).toBe("infra-health")
   })
 
-  it("renders full page topology, partial degradation, catalog filtering, and localized PluginLinks", async () => {
+  it("renders attention strip, 5 KPI tiles, nested 7/5 topology + catalog, and navigates on click", async () => {
     resetTestSdk({
       locale: "zh",
       apiFetch: vi.fn(async () => mockSnapshot),
     })
 
     const Page = plugin.routes![0].element
-    render(<Page pluginId="infra_overview" />)
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <Page pluginId="infra_overview" />
+        <LocationProbe />
+      </MemoryRouter>,
+    )
 
-    expect(await screen.findByTestId("infra-providers")).toHaveTextContent("proxmox")
-    expect(screen.getByTestId("infra-topology")).toHaveTextContent("cluster-01")
-    expect(screen.getByTestId("infra-summary-tiles")).toHaveTextContent("不可用")
-    expect(screen.getByTestId("infra-catalog")).toHaveTextContent("Finance")
+    expect(await screen.findByTestId("infra-attention-strip")).toHaveTextContent("25 次重启 (CrashLoopBackOff)")
+    expect(screen.queryByTestId("infra-providers")).toBeNull()
 
-    const obsProviderLabel = screen.getByText("observability")
-    expect(obsProviderLabel.closest("a")).toBeNull()
+    const kpis = screen.getByTestId("infra-summary-tiles")
+    expect(kpis).toHaveTextContent("12%")
+    expect(kpis).toHaveTextContent("40 / 42")
+    expect(kpis).toHaveTextContent("不可用")
 
-    const k8sLink = screen.getByText(/K8s 节点: node-01/).closest("a")
-    expect(k8sLink).toHaveAttribute("href", "/zh/p/kubernetes")
+    const topology = screen.getByTestId("infra-topology")
+    expect(topology).toHaveTextContent("cluster-01")
+    expect(topology).toHaveTextContent("node-01")
+    expect(topology).toHaveTextContent("40/42 Pods")
+
+    const catalog = screen.getByTestId("infra-catalog")
+    expect(catalog).toHaveTextContent("FNOS NAS")
+    expect(catalog).toHaveTextContent("QEMU 101 · running")
+
+    fireEvent.click(screen.getByText("default/api-0"))
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/p/kubernetes")
+
+    fireEvent.click(within(topology).getByText("pve-01"))
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/p/proxmox")
 
     fireEvent.click(screen.getByRole("button", { name: "Apps" }))
-    expect(screen.getByTestId("infra-catalog")).toHaveTextContent("Finance")
-    expect(screen.getByTestId("infra-catalog")).not.toHaveTextContent("Grafana")
+    expect(catalog).toHaveTextContent("Finance")
+    expect(catalog).not.toHaveTextContent("FNOS NAS")
   })
 
-  it("renders compact overviewWidget with localized workspace link", async () => {
+  it("hides attention strip and recent audit when empty, showing all-healthy status", async () => {
+    resetTestSdk({
+      locale: "zh",
+      apiFetch: vi.fn(async () => ({
+        ...mockSnapshot,
+        attention_items: [],
+        recent_audit: [],
+      })),
+    })
+
+    const Page = plugin.routes![0].element
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <Page pluginId="infra_overview" />
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByTestId("page-header-meta")).toHaveTextContent("全部正常")
+    expect(screen.queryByTestId("infra-attention-strip")).toBeNull()
+    expect(screen.queryByTestId("infra-recent-audit")).toBeNull()
+  })
+
+  it("renders compact overviewWidget with localized metrics and single-prefix link", async () => {
     resetTestSdk({
       locale: "zh",
       apiFetch: vi.fn(async () => mockSnapshot),
     })
 
     const Widget = plugin.overviewWidgets![0].component
-    render(<Widget pluginId="infra_overview" />)
+    render(
+      <MemoryRouter>
+        <Widget pluginId="infra_overview" />
+      </MemoryRouter>,
+    )
 
     const widget = await screen.findByTestId("infra-health-widget")
-    expect(widget).toHaveTextContent("1 node, 2 guests")
-    const link = screen.getByText("打开基础设施全景").closest("a")
-    expect(link).toHaveAttribute("href", "/zh/p/infra_overview")
+    expect(widget).toHaveTextContent("1 节点 · 2 实例")
+    expect(widget).not.toHaveTextContent("1 node, 2 guests")
+    const link = screen.getByText("打开总览").closest("a")
+    expect(link).toHaveAttribute("href", "/p/infra_overview")
   })
 })

@@ -8,9 +8,11 @@ describe("proxmox plugin UI", () => {
     resetTestSdk()
   })
 
-  it("exports valid v1 plugin descriptor", () => {
+  it("exports valid v1 plugin descriptor with meta", () => {
     expect(plugin.apiVersion).toBe("v1")
     expect(plugin.id).toBe("proxmox")
+    expect(plugin.meta?.name).toBe("Proxmox VE")
+    expect(plugin.meta?.nameZh).toBe("Proxmox VE")
     expect(plugin.routes).toHaveLength(1)
   })
 
@@ -26,10 +28,10 @@ describe("proxmox plugin UI", () => {
     })
     const Page = plugin.routes![0].element
     render(<Page pluginId="proxmox" />)
-    expect(await screen.findByTestId("empty-state")).toHaveTextContent("Proxmox VE connector not configured")
+    expect(await screen.findByTestId("empty-state")).toHaveTextContent("Proxmox not configured")
   })
 
-  it("renders guests, LXC terminal websocket, tasks UPID log, syslog, and action confirm", async () => {
+  it("renders guests with QEMU allocated disk, RowActions menu, unified Sheet, tasks Sheet, and syslog", async () => {
     const apiFetch = vi.fn(async (path: string, options?: { method?: string }) => {
       if (path === "/plugins/proxmox/overview") {
         return {
@@ -64,11 +66,11 @@ describe("proxmox plugin UI", () => {
               cpus: 8,
               mem_used_bytes: 8000000000,
               mem_total_bytes: 16000000000,
-              disk_used_bytes: 50000000000,
-              disk_total_bytes: 320000000000,
+              disk_used_bytes: 0,
+              disk_total_bytes: 64 * 1024 ** 3,
               uptime_seconds: 86400,
               tags: ["k3s"],
-              allowed_actions: ["shutdown", "reboot"],
+              allowed_actions: ["shutdown", "reboot", "stop"],
               terminal_available: false,
               console_url: "https://pve.example.com:8006/#v1:0:=qemu/102",
             },
@@ -81,8 +83,8 @@ describe("proxmox plugin UI", () => {
               cpus: 2,
               mem_used_bytes: 512000000,
               mem_total_bytes: 2048000000,
-              disk_used_bytes: 2000000000,
-              disk_total_bytes: 16000000000,
+              disk_used_bytes: 2 * 1024 ** 3,
+              disk_total_bytes: 16 * 1024 ** 3,
               uptime_seconds: 43200,
               tags: ["edge"],
               allowed_actions: ["reboot"],
@@ -112,6 +114,12 @@ describe("proxmox plugin UI", () => {
         return {
           timeframe: "hour",
           points: [{ time: 1732700000, cpu_ratio: 0.12, mem_used_bytes: 16000000000, mem_total_bytes: 32000000000, netin_bps: 1024, netout_bps: 512 }],
+        }
+      }
+      if (path.startsWith("/plugins/proxmox/nodes/pve-01/qemu/102/rrd") || path.startsWith("/plugins/proxmox/nodes/pve-01/lxc/105/rrd")) {
+        return {
+          timeframe: "hour",
+          points: [{ time: 1732700000, cpu_ratio: 0.05, mem_used_bytes: 1000000000, mem_total_bytes: 2000000000, netin_bps: 2048, netout_bps: 1024 }],
         }
       }
       if (path.startsWith("/plugins/proxmox/nodes/pve-01/tasks?")) {
@@ -146,28 +154,41 @@ describe("proxmox plugin UI", () => {
     const Page = plugin.routes![0].element
     render(<Page pluginId="proxmox" />)
 
-    expect(await screen.findByTestId("proxmox-guests-table")).toHaveTextContent("cluster-01")
+    await screen.findByText("cluster-01")
+    const guestsTable = screen.getByTestId("proxmox-guests-table")
+    expect(guestsTable).toHaveTextContent("cluster-01")
+    expect(guestsTable).toHaveTextContent("64.0 GiB")
+    expect(guestsTable).not.toHaveTextContent("0 B / 64.0 GiB")
+    expect(guestsTable).not.toHaveTextContent("Force Stop")
     expect(screen.getByTestId("proxmox-storage-pools")).toHaveTextContent("fast-vm")
 
-    fireEvent.click(screen.getByText("Terminal"))
+    fireEvent.click(screen.getByRole("button", { name: "Terminal" }))
+    const guestSheet = await screen.findByTestId("proxmox-guest-sheet")
+    expect(guestSheet).toHaveTextContent("ingress-proxy")
     expect(await screen.findByTestId("terminal-pane")).toHaveAttribute(
       "data-ws-url",
       "ws://127.0.0.1/api/v1/plugins/proxmox/ws/nodes/pve-01/lxc/105/terminal",
     )
+    fireEvent.click(screen.getByRole("button", { name: "Close" }))
+    expect(screen.queryByTestId("proxmox-guest-sheet")).toBeNull()
 
-    fireEvent.click(screen.getByText("Shutdown"))
+    const moreButtons = screen.getAllByRole("button", { name: "More actions" })
+    fireEvent.click(moreButtons[0])
+    expect(screen.getByRole("menuitem", { name: "Force Stop" })).toHaveAttribute("data-tone", "danger")
+    fireEvent.click(screen.getByRole("menuitem", { name: "Shutdown" }))
     expect(await screen.findByRole("dialog")).toHaveTextContent("Shutdown VM 102")
     fireEvent.click(screen.getByText("Cancel"))
 
     fireEvent.click(screen.getByRole("tab", { name: "Tasks" }))
     fireEvent.click(await screen.findByText("qmstart"))
     expect(await screen.findByTestId("proxmox-task-log-panel")).toHaveTextContent("TASK OK")
+    fireEvent.click(screen.getByRole("button", { name: "Close" }))
 
     fireEvent.click(screen.getByRole("tab", { name: "Syslog" }))
     expect(await screen.findByTestId("log-viewer")).toHaveTextContent("Started PVE")
   })
 
-  it("isolates partial node endpoint errors and resets terminal on node switch", async () => {
+  it("isolates partial node endpoint errors and resets sheet on node switch", async () => {
     const apiFetch = vi.fn(async (path: string) => {
       if (path === "/plugins/proxmox/overview") {
         return {
@@ -216,8 +237,9 @@ describe("proxmox plugin UI", () => {
     const Page = plugin.routes![0].element
     render(<Page pluginId="proxmox" />)
 
-    expect(await screen.findByTestId("proxmox-guests-table")).toHaveTextContent("edge-ct")
-    fireEvent.click(screen.getByText("Terminal"))
+    await screen.findByText("edge-ct")
+    expect(screen.getByTestId("proxmox-guests-table")).toHaveTextContent("edge-ct")
+    fireEvent.click(screen.getByRole("button", { name: "Terminal" }))
     expect(await screen.findByTestId("terminal-pane")).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole("button", { name: /pve-02/i }))

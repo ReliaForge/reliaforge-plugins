@@ -4,14 +4,22 @@ import {
   ConfirmActionDialog,
   DataTable,
   PageHeader,
+  RowActions,
+  Sheet,
+  StatGrid,
+  StatTile,
   StatePanel,
+  Status,
   apiFetch,
   useLocale,
   type ConfirmActionRequest,
   type DataTableColumn,
   type PluginPageProps,
+  type RowActionItem,
+  type RowActionMenuEntry,
+  type StatusTone,
 } from "@reliaforge/plugin-sdk"
-import { ExternalLink, GitBranch, Layers, RefreshCw, RotateCw, X } from "lucide-react"
+import { ExternalLink, GitBranch, Layers, Play, RefreshCw, RotateCw } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { getArgocdCopy } from "./i18n"
 import type {
@@ -24,17 +32,14 @@ import type {
   ArgoResource,
 } from "./types"
 
-function syncTone(status: string): "success" | "warning" | "neutral" {
-  if (status === "Synced") return "success"
-  if (status === "OutOfSync") return "warning"
-  return "neutral"
-}
-
-function healthTone(status: string): "success" | "warning" | "danger" | "neutral" {
-  if (status === "Healthy") return "success"
-  if (status === "Progressing") return "warning"
-  if (status === "Degraded" || status === "Missing") return "danger"
-  return "neutral"
+function resolveHealthStatus(
+  status: string,
+  copy: ReturnType<typeof getArgocdCopy>,
+): { tone?: StatusTone; label?: string } {
+  const norm = status.trim().toLowerCase()
+  if (norm === "missing") return { tone: "danger", label: copy.healthMissing }
+  if (norm === "suspended") return { tone: "neutral", label: copy.healthSuspended }
+  return {}
 }
 
 interface PendingDialogState {
@@ -110,17 +115,6 @@ export function ArgoCdPage(_props: PluginPageProps) {
     void loadApplications()
   }, [loadApplications])
 
-  useEffect(() => {
-    if (!selectedAppName) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !dialogState) {
-        closeDetail()
-      }
-    }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [closeDetail, dialogState, selectedAppName])
-
   const triggerPreview = useCallback(
     async (appName: string, action: ArgoAction) => {
       setPreviewPending(true)
@@ -187,34 +181,41 @@ export function ArgoCdPage(_props: PluginPageProps) {
       {
         id: "name",
         header: copy.colName,
+        minWidth: "10rem",
+        truncate: true,
         accessor: (row) => row.name,
         cell: (row) => (
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
             <GitBranch className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
-            <span className="font-semibold text-ink">{row.name}</span>
+            <span className="truncate font-medium text-ink">{row.name}</span>
           </div>
         ),
       },
       {
         id: "project",
         header: copy.colProject,
-        accessor: (row) => `${row.project}/${row.namespace}`,
+        minWidth: "9rem",
+        truncate: true,
+        hideBelow: "md",
+        accessor: (row) => `${row.project} / ${row.namespace}`,
         cell: (row) => (
           <span className="font-mono text-xs text-muted">
-            {row.project} / {row.namespace}
+            {row.project} / {row.namespace || "—"}
           </span>
         ),
       },
       {
         id: "sync_status",
         header: copy.colSync,
+        width: "8rem",
+        nowrap: true,
         accessor: (row) => row.sync_status,
         cell: (row) => (
-          <div className="flex items-center gap-1.5">
-            <Badge tone={syncTone(row.sync_status)}>{row.sync_status}</Badge>
+          <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <Status value={row.sync_status} />
             {row.out_of_sync_count > 0 ? (
               <span className="text-[11px] font-medium text-warning-ink tabular-nums">
-                ({copy.outOfSyncCount.replace("{count}", String(row.out_of_sync_count))})
+                ({row.out_of_sync_count})
               </span>
             ) : null}
           </div>
@@ -223,15 +224,23 @@ export function ArgoCdPage(_props: PluginPageProps) {
       {
         id: "health_status",
         header: copy.colHealth,
+        width: "6.5rem",
+        nowrap: true,
         accessor: (row) => row.health_status,
-        cell: (row) => <Badge tone={healthTone(row.health_status)}>{row.health_status}</Badge>,
+        cell: (row) => {
+          const resolved = resolveHealthStatus(row.health_status, copy)
+          return <Status value={row.health_status} tone={resolved.tone} label={resolved.label} />
+        },
       },
       {
         id: "revision",
         header: copy.colRevision,
+        width: "6.5rem",
+        nowrap: true,
+        hideBelow: "lg",
         accessor: (row) => row.revision,
         cell: (row) => (
-          <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-xs text-ink tabular-nums">
+          <span className="inline-block rounded border border-line bg-panel-inset px-1.5 py-0.5 font-mono text-xs text-ink tabular-nums">
             {row.revision ? row.revision.slice(0, 8) : "—"}
           </span>
         ),
@@ -239,9 +248,12 @@ export function ArgoCdPage(_props: PluginPageProps) {
       {
         id: "policy",
         header: copy.colPolicy,
+        width: "8.5rem",
+        nowrap: true,
+        hideBelow: "xl",
         accessor: (row) => `${row.self_heal}-${row.prune}`,
         cell: (row) => (
-          <div className="flex flex-wrap gap-1">
+          <div className="inline-flex items-center gap-1 whitespace-nowrap">
             {row.self_heal ? <Badge tone="success">{copy.selfHeal}</Badge> : null}
             {row.prune ? <Badge tone="warning">{copy.prune}</Badge> : null}
             {!row.self_heal && !row.prune ? <span className="text-xs text-muted">—</span> : null}
@@ -251,49 +263,78 @@ export function ArgoCdPage(_props: PluginPageProps) {
       {
         id: "actions",
         header: copy.colActions,
+        width: "6rem",
         align: "right",
-        cell: (row) => (
-          <div className="flex flex-wrap items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
-            {(["refresh", "hard_refresh", "sync"] as const).map((act) => {
-              const allowed = row.allowed_actions.includes(act)
-              return (
-                <Button
-                  key={act}
-                  type="button"
-                  variant={act === "sync" ? "primary" : "secondary"}
-                  size="small"
-                  disabled={!allowed || previewPending}
-                  onClick={() => void triggerPreview(row.name, act)}
-                >
-                  {actionLabel(act)}
-                </Button>
-              )
-            })}
-            <Button
-              type="button"
-              variant="ghost"
-              size="small"
-              onClick={() => void loadDetail(row.name)}
-            >
-              <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-              {copy.inspectTree}
-            </Button>
-            {row.web_url ? (
-              <a
-                href={row.web_url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-9 items-center gap-1 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
-              >
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                {copy.openExternalApp}
-              </a>
-            ) : null}
-          </div>
-        ),
+        nowrap: true,
+        sticky: "right",
+        cell: (row) => {
+          const canRefresh = row.allowed_actions.includes("refresh")
+          const canHardRefresh = row.allowed_actions.includes("hard_refresh")
+          const canSync = row.allowed_actions.includes("sync")
+          const showInlineSync = row.sync_status === "OutOfSync" && canSync
+
+          const inline: RowActionItem[] = [
+            {
+              id: "tree",
+              label: copy.inspectTree,
+              icon: <Layers className="h-3.5 w-3.5" aria-hidden="true" />,
+              onClick: () => void loadDetail(row.name),
+            },
+          ]
+          if (showInlineSync) {
+            inline.push({
+              id: "sync",
+              label: copy.actionSync,
+              icon: <Play className="h-3.5 w-3.5" aria-hidden="true" />,
+              disabled: previewPending,
+              onClick: () => void triggerPreview(row.name, "sync"),
+            })
+          }
+
+          const menu: RowActionMenuEntry[] = [
+            {
+              id: "refresh",
+              label: copy.actionRefresh,
+              icon: <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />,
+              disabled: !canRefresh || previewPending,
+              title: !canRefresh ? copy.actionDisabledHint : undefined,
+              onClick: () => void triggerPreview(row.name, "refresh"),
+            },
+            {
+              id: "hard_refresh",
+              label: copy.actionHardRefresh,
+              icon: <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />,
+              disabled: !canHardRefresh || previewPending,
+              title: !canHardRefresh ? copy.actionDisabledHint : undefined,
+              onClick: () => void triggerPreview(row.name, "hard_refresh"),
+            },
+          ]
+
+          if (!showInlineSync) {
+            menu.push({
+              id: "sync",
+              label: copy.actionSync,
+              icon: <Play className="h-3.5 w-3.5" aria-hidden="true" />,
+              disabled: !canSync || previewPending,
+              title: !canSync ? copy.actionDisabledHint : undefined,
+              onClick: () => void triggerPreview(row.name, "sync"),
+            })
+          }
+
+          if (row.web_url) {
+            menu.push("separator", {
+              id: "open",
+              label: copy.openExternalApp,
+              icon: <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />,
+              onClick: () => window.open(row.web_url, "_blank", "noopener,noreferrer"),
+            })
+          }
+
+          return <RowActions inline={inline} menu={menu} />
+        },
       },
     ],
-    [actionLabel, copy, loadDetail, previewPending, triggerPreview],
+    [copy, loadDetail, previewPending, triggerPreview],
   )
 
   const resourceColumns = useMemo<DataTableColumn<ArgoResource>[]>(
@@ -301,39 +342,53 @@ export function ArgoCdPage(_props: PluginPageProps) {
       {
         id: "kind",
         header: copy.resKind,
+        width: "8rem",
+        nowrap: true,
         accessor: (row) => row.kind,
-        cell: (row) => <span className="font-mono text-xs font-semibold text-ink">{row.kind}</span>,
+        cell: (row) => <span className="font-mono text-xs font-medium text-ink">{row.kind}</span>,
       },
       {
         id: "namespace",
         header: copy.resNamespace,
+        width: "8rem",
+        nowrap: true,
+        hideBelow: "sm",
         accessor: (row) => row.namespace,
         cell: (row) => <span className="font-mono text-xs text-muted">{row.namespace || "cluster"}</span>,
       },
       {
         id: "name",
         header: copy.resName,
+        minWidth: "10rem",
+        truncate: true,
         accessor: (row) => row.name,
         cell: (row) => <span className="font-mono text-xs text-ink">{row.name}</span>,
       },
       {
         id: "status",
         header: copy.resSync,
+        width: "6.5rem",
+        nowrap: true,
         accessor: (row) => row.status,
-        cell: (row) => <Badge tone={syncTone(row.status)}>{row.status}</Badge>,
+        cell: (row) => <Status value={row.status} />,
       },
       {
         id: "health",
         header: copy.resHealth,
+        width: "6.5rem",
+        nowrap: true,
         accessor: (row) => row.health,
-        cell: (row) => <Badge tone={healthTone(row.health)}>{row.health}</Badge>,
+        cell: (row) => {
+          const resolved = resolveHealthStatus(row.health, copy)
+          return <Status value={row.health} tone={resolved.tone} label={resolved.label} />
+        },
       },
     ],
     [copy],
   )
 
   if (loading && !data) {
-    return <StatePanel kind="loading" title={copy.loadingTitle} description={copy.loadingDescription} />
+    return <StatePanel kind="loading" title={copy.loadingTitle} />
   }
 
   if (error && !data) {
@@ -376,27 +431,36 @@ export function ArgoCdPage(_props: PluginPageProps) {
     : null
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <PageHeader
-        eyebrow={copy.eyebrow}
         title={copy.title}
-        description={copy.description}
+        meta={
+          <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums" data-testid="argocd-header-meta">
+            <span className={outOfSyncCount > 0 ? "font-medium text-warning-ink" : "text-muted"}>
+              {syncedCount}/{apps.length} {copy.metaSynced}
+            </span>
+            <span className="text-muted/50" aria-hidden="true">·</span>
+            <span className={attentionCount > 0 ? "font-medium text-danger-ink" : "text-muted"}>
+              {healthyCount}/{apps.length} {copy.metaHealthy}
+            </span>
+            {data?.read_only ? <Badge tone="warning">{copy.readOnlyBadge}</Badge> : null}
+          </div>
+        }
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            {data?.read_only ? <Badge tone="warning">{copy.readOnlyBadge}</Badge> : null}
             {data?.argocd_web_url ? (
               <a
                 href={data.argocd_web_url}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex h-10 items-center gap-2 rounded-md border border-line bg-panel px-4 text-sm font-medium text-ink transition-colors hover:bg-neutral-soft"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
               >
-                <ExternalLink className="h-4 w-4" aria-hidden="true" />
-                {copy.openArgo}
+                <span>{copy.openArgo}</span>
+                <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
               </a>
             ) : null}
-            <Button variant="secondary" disabled={loading} onClick={() => void loadApplications()}>
-              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+            <Button variant="secondary" size="small" disabled={loading} onClick={() => void loadApplications()}>
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
               {copy.refreshList}
             </Button>
           </div>
@@ -407,118 +471,120 @@ export function ArgoCdPage(_props: PluginPageProps) {
         <div
           role="status"
           data-testid="argocd-action-notice"
-          className="flex items-center justify-between gap-3 rounded-lg border border-success-ink/20 bg-success-soft px-4 py-2.5 text-xs text-success-ink"
+          className="flex items-center justify-between gap-3 rounded-lg border border-success/25 bg-success-soft px-3.5 py-2 text-xs text-success-ink"
         >
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} className="font-semibold hover:underline">
+          <button type="button" onClick={() => setNotice(null)} className="font-medium hover:underline">
             {copy.close}
           </button>
         </div>
       ) : null}
 
       {error ? (
-        <div role="alert" className="rounded-lg border border-danger-ink/20 bg-danger-soft px-4 py-3 text-xs text-danger-ink">
+        <div role="alert" className="rounded-lg border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs text-danger-ink">
           {error}
         </div>
       ) : null}
 
-      <section className="overflow-hidden rounded-lg border border-line bg-panel">
-        <div className="grid grid-cols-2 md:grid-cols-5">
-          {[
-            { label: copy.totalApps, value: apps.length, cls: "text-ink" },
-            { label: copy.syncedApps, value: syncedCount, cls: "text-success-ink" },
-            { label: copy.outOfSyncApps, value: outOfSyncCount, cls: outOfSyncCount > 0 ? "text-warning-ink" : "text-ink" },
-            { label: copy.healthyApps, value: healthyCount, cls: "text-success-ink" },
-            { label: copy.degradedApps, value: attentionCount, cls: attentionCount > 0 ? "text-danger-ink" : "text-ink" },
-          ].map((tile) => (
-            <div
-              key={tile.label}
-              className="border-b border-line px-4 py-3.5 odd:border-r last:col-span-2 last:border-b-0 last:border-r-0 md:border-b-0 md:border-r md:last:col-span-1 md:last:border-r-0"
-            >
-              <p className="text-[11px] text-muted">{tile.label}</p>
-              <p className={`mt-1 text-lg font-semibold tabular-nums ${tile.cls}`}>{tile.value}</p>
-            </div>
-          ))}
-        </div>
-      </section>
+      <StatGrid data-testid="argocd-stat-grid">
+        <StatTile label={copy.totalApps} value={apps.length} />
+        <StatTile label={copy.syncedApps} value={syncedCount} tone={syncedCount === apps.length && apps.length > 0 ? "success" : "default"} />
+        <StatTile label={copy.outOfSyncApps} value={outOfSyncCount} tone={outOfSyncCount > 0 ? "warning" : "default"} />
+        <StatTile label={copy.healthyApps} value={healthyCount} tone={healthyCount === apps.length && apps.length > 0 ? "success" : "default"} />
+        <StatTile label={copy.degradedApps} value={attentionCount} tone={attentionCount > 0 ? "danger" : "default"} />
+      </StatGrid>
 
       <DataTable
         columns={columns}
         rows={apps}
         rowKey={(row) => row.name}
+        density="compact"
         searchable
         searchPlaceholder={copy.searchPlaceholder}
         loading={loading}
         emptyTitle={copy.emptyTitle}
-        emptyDescription={copy.emptyDescription}
         initialSortColumnId="name"
         onRowClick={(row) => void loadDetail(row.name)}
         data-testid="argocd-apps-table"
       />
 
-      {selectedAppName ? (
-        <div
-          className="fixed inset-0 z-40 flex justify-end bg-inverse/55"
-          role="presentation"
-          onClick={closeDetail}
-        >
-          <aside
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${copy.treeTitle} ${selectedAppName}`}
-            data-testid="argocd-tree-drawer"
-            className="flex h-full w-full max-w-3xl flex-col overflow-hidden border-l border-line bg-panel text-ink shadow-lift"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-3 border-b border-line bg-canvas/60 px-5 py-4">
-              <div className="min-w-0">
-                <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-accent">
-                  {copy.treeTitle}
-                </p>
-                <h2 className="mt-0.5 truncate text-base font-semibold text-ink">{selectedAppName}</h2>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button type="button" variant="secondary" size="small" disabled={detailLoading} onClick={() => void loadDetail(selectedAppName)}>
-                  <RotateCw className={`h-3.5 w-3.5 ${detailLoading ? "animate-spin" : ""}`} aria-hidden="true" />
-                  {copy.refreshList}
-                </Button>
-                <Button type="button" variant="ghost" size="small" autoFocus onClick={closeDetail}>
-                  <X className="h-4 w-4" aria-hidden="true" />
-                  {copy.close}
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex-1 space-y-4 overflow-y-auto p-5">
-              {detailLoading && !appDetail ? (
-                <StatePanel kind="loading" title={copy.treeLoading} description={selectedAppName} />
-              ) : detailError ? (
-                <StatePanel kind="error" title={copy.treeError} description={detailError} onRetry={() => loadDetail(selectedAppName)} />
-              ) : appDetail ? (
-                <>
-                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-canvas p-3 text-xs">
-                    <Badge tone={syncTone(appDetail.sync_status)}>{appDetail.sync_status}</Badge>
-                    <Badge tone={healthTone(appDetail.health_status)}>{appDetail.health_status}</Badge>
-                    <span className="font-mono text-muted">
-                      {appDetail.project} / {appDetail.namespace}
-                    </span>
-                    <span className="font-mono text-ink">@{appDetail.revision.slice(0, 8)}</span>
-                  </div>
-                  <DataTable
-                    columns={resourceColumns}
-                    rows={appDetail.resources}
-                    rowKey={(r) => `${r.kind}:${r.namespace}:${r.name}`}
-                    searchable
-                    emptyTitle={copy.treeEmpty}
-                    emptyDescription={selectedAppName}
-                    data-testid="argocd-resources-table"
-                  />
-                </>
+      <Sheet
+        open={selectedAppName !== null}
+        onClose={closeDetail}
+        title={selectedAppName ?? copy.treeTitle}
+        meta={
+          appDetail ? (
+            <>
+              <Status value={appDetail.sync_status} />
+              <Status
+                value={appDetail.health_status}
+                tone={resolveHealthStatus(appDetail.health_status, copy).tone}
+                label={resolveHealthStatus(appDetail.health_status, copy).label}
+              />
+              <span className="font-mono text-muted">
+                {appDetail.project} / {appDetail.namespace || "—"}
+              </span>
+              {appDetail.revision ? (
+                <span className="font-mono text-ink tabular-nums">@{appDetail.revision.slice(0, 8)}</span>
               ) : null}
+            </>
+          ) : (
+            <span>{copy.treeTitle}</span>
+          )
+        }
+        actions={
+          selectedAppName ? (
+            <div className="flex items-center gap-2">
+              {appDetail?.web_url ? (
+                <a
+                  href={appDetail.web_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
+                >
+                  <span>{copy.openArgo}</span>
+                  <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+                </a>
+              ) : null}
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={detailLoading}
+                onClick={() => void loadDetail(selectedAppName)}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${detailLoading ? "animate-spin" : ""}`} aria-hidden="true" />
+                {copy.refreshList}
+              </Button>
             </div>
-          </aside>
+          ) : null
+        }
+        size="xl"
+        data-testid="argocd-tree-drawer"
+      >
+        <div data-rf-plugin="gitops_argocd" className="space-y-4">
+          {detailLoading && !appDetail ? (
+            <StatePanel kind="loading" title={copy.treeLoading} />
+          ) : detailError ? (
+            <StatePanel
+              kind="error"
+              title={copy.treeError}
+              description={detailError}
+              onRetry={() => (selectedAppName ? loadDetail(selectedAppName) : Promise.resolve())}
+            />
+          ) : appDetail ? (
+            <DataTable
+              columns={resourceColumns}
+              rows={appDetail.resources}
+              rowKey={(r) => `${r.kind}:${r.namespace}:${r.name}`}
+              density="compact"
+              searchable
+              emptyTitle={copy.treeEmpty}
+              data-testid="argocd-resources-table"
+            />
+          ) : null}
         </div>
-      ) : null}
+      </Sheet>
 
       <ConfirmActionDialog
         open={dialogState !== null}

@@ -64,6 +64,7 @@ export interface AlertItem {
   summary: string
   starts_at: string
   labels: Record<string, string>
+  is_meta?: boolean
 }
 
 export interface SilenceMatcher {
@@ -85,6 +86,9 @@ export interface SilenceItem {
 export interface AlertsResponse {
   configured: boolean
   read_only: boolean
+  firing_count?: number
+  silenced_count?: number
+  meta_count?: number
   alerts: AlertItem[]
   silences: SilenceItem[]
 }

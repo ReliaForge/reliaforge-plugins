@@ -8,9 +8,11 @@ describe("gitops_argocd plugin UI", () => {
     resetTestSdk()
   })
 
-  it("exports valid v1 plugin descriptor", () => {
+  it("exports valid v1 plugin descriptor with meta", () => {
     expect(plugin.apiVersion).toBe("v1")
     expect(plugin.id).toBe("gitops_argocd")
+    expect(plugin.meta?.name).toBe("GitOps")
+    expect(plugin.meta?.nameZh).toBe("GitOps")
     expect(plugin.routes).toHaveLength(1)
   })
 
@@ -25,10 +27,10 @@ describe("gitops_argocd plugin UI", () => {
     })
     const Page = plugin.routes![0].element
     render(<Page pluginId="gitops_argocd" />)
-    expect(await screen.findByTestId("empty-state")).toHaveTextContent("Argo CD connector not configured")
+    expect(await screen.findByTestId("empty-state")).toHaveTextContent("Argo CD not configured")
   })
 
-  it("inspects resource tree and executes sync via preview confirmation", async () => {
+  it("renders 5-tile StatGrid, header meta summary, Sheet resource tree, and RowActions sync for OutOfSync apps", async () => {
     const apiFetch = vi.fn(async (path: string, options?: { method?: string; body?: unknown }) => {
       if (path === "/plugins/gitops_argocd/applications") {
         return {
@@ -99,8 +101,11 @@ describe("gitops_argocd plugin UI", () => {
     render(<Page pluginId="gitops_argocd" />)
 
     expect(await screen.findByTestId("argocd-apps-table")).toHaveTextContent("monitoring")
+    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("0/1 synced")
+    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("1/1 healthy")
+    expect(screen.getAllByTestId("stat-tile")).toHaveLength(5)
 
-    fireEvent.click(screen.getByText("Resource Tree"))
+    fireEvent.click(screen.getByRole("button", { name: "Resource Tree" }))
     expect(await screen.findByTestId("argocd-tree-drawer")).toHaveTextContent("prometheus")
     fireEvent.click(screen.getByRole("button", { name: "Close" }))
 
@@ -111,7 +116,7 @@ describe("gitops_argocd plugin UI", () => {
     expect(await screen.findByTestId("argocd-action-notice")).toHaveTextContent("aud-0002")
   })
 
-  it("closes dialog and invalidates single-use token when execute fails or blocks", async () => {
+  it("moves Sync into More menu when already Synced and closes dialog on blocked execute", async () => {
     const apiFetch = vi.fn(async (path: string, options?: { method?: string }) => {
       if (path === "/plugins/gitops_argocd/applications") {
         return {
@@ -165,8 +170,11 @@ describe("gitops_argocd plugin UI", () => {
 
     const table = await screen.findByTestId("argocd-apps-table")
     expect(table).not.toHaveTextContent("Manual")
+    expect(screen.queryByRole("button", { name: "Sync" })).toBeNull()
 
-    fireEvent.click(screen.getByRole("button", { name: "Sync" }))
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }))
+    expect(screen.getByRole("menuitem", { name: "Refresh" })).toBeDisabled()
+    fireEvent.click(screen.getByRole("menuitem", { name: "Sync" }))
     expect(await screen.findByRole("dialog")).toHaveTextContent("Sync core")
 
     fireEvent.click(screen.getByText("Execute"))
@@ -174,5 +182,46 @@ describe("gitops_argocd plugin UI", () => {
     expect(alert).toHaveTextContent("Blocked by policy")
     expect(alert).toHaveTextContent("aud-0009")
     expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
+  it("renders Chinese locale and disables menu actions for non-allowlisted apps", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/plugins/gitops_argocd/applications") {
+        return {
+          configured: true,
+          read_only: true,
+          argocd_web_url: "https://argo.example.com",
+          applications: [
+            {
+              name: "ingress",
+              project: "infra",
+              namespace: "kube-system",
+              sync_status: "OutOfSync",
+              health_status: "Degraded",
+              revision: "12345678abcd",
+              self_heal: false,
+              prune: true,
+              out_of_sync_count: 2,
+              web_url: "",
+              allowed_actions: [],
+            },
+          ],
+        }
+      }
+      throw new Error(`Unexpected call: ${path}`)
+    })
+    resetTestSdk({ locale: "zh", apiFetch })
+
+    const Page = plugin.routes![0].element
+    render(<Page pluginId="gitops_argocd" />)
+
+    expect(await screen.findByTestId("argocd-apps-table")).toHaveTextContent("ingress")
+    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("只读")
+    expect(screen.queryByRole("button", { name: "同步" })).toBeNull()
+
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }))
+    expect(screen.getByRole("menuitem", { name: "刷新" })).toBeDisabled()
+    expect(screen.getByRole("menuitem", { name: "强制刷新" })).toBeDisabled()
+    expect(screen.getByRole("menuitem", { name: "同步" })).toBeDisabled()
   })
 })

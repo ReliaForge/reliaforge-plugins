@@ -5,6 +5,12 @@ import "./styles.css"
 export const plugin: ReliaForgeFrontendPlugin = {
   apiVersion: "v1",
   id: "infra_overview",
+  meta: {
+    name: "Overview",
+    nameZh: "总览",
+    description: "Cross-layer infrastructure cockpit for Proxmox, Kubernetes, GitOps, alerts, and services.",
+    descriptionZh: "汇集虚拟化、Kubernetes、GitOps、告警与服务目录的运维总览台。",
+  },
   routes: [
     {
       path: "",
