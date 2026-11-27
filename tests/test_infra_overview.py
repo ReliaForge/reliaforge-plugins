@@ -969,16 +969,21 @@ def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
                 "mem_ratio": 0.5,
             }
 
-            attention_ids = [item["id"] for item in snap["attention_items"]]
-            assert "alert:fp-real" in attention_ids
-            assert "alert:fp-watchdog" not in attention_ids
-            assert "alert:fp-inhibitor" not in attention_ids
+            attention_by_id = {item["id"]: item for item in snap["attention_items"]}
+            assert "alert:fp-real" in attention_by_id
+            assert attention_by_id["alert:fp-real"]["route"] == "/p/observability"
+            assert "alert:fp-watchdog" not in attention_by_id
+            assert "alert:fp-inhibitor" not in attention_by_id
             pod_attention = [
                 item for item in snap["attention_items"] if item["kind"] == "pod_restarts"
             ]
             assert [item["count"] for item in pod_attention] == [25, 8, 5, 3, 2]
             assert pod_attention[0]["severity"] == "danger"
-            assert "argocd-app:media-stack" in attention_ids
-            assert "pve-mem:pve" in attention_ids
-            assert "pve-storage:pve/local-lvm" in attention_ids
-            assert "pve-storage:pve/archive" not in attention_ids
+            assert pod_attention[0]["route"] == "/p/kubernetes"
+            assert "argocd-app:media-stack" in attention_by_id
+            assert attention_by_id["argocd-app:media-stack"]["route"] == "/p/gitops_argocd"
+            assert "pve-mem:pve" in attention_by_id
+            assert attention_by_id["pve-mem:pve"]["route"] == "/p/proxmox"
+            assert "pve-storage:pve/local-lvm" in attention_by_id
+            assert attention_by_id["pve-storage:pve/local-lvm"]["route"] == "/p/proxmox"
+            assert "pve-storage:pve/archive" not in attention_by_id

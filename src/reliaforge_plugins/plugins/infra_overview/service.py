@@ -434,7 +434,7 @@ def _alert_attention_items(active_alerts: list[dict[str, Any]]) -> list[Attentio
                 target=target,
                 count=None,
                 detail=str(alert.get("summary") or raw_sev),
-                route="/plugins/observability",
+                route="/p/observability",
             )
         )
     return items
@@ -462,7 +462,7 @@ def _pod_attention_items(restarting_pods: list[dict[str, Any]]) -> list[Attentio
                 target=target,
                 count=restarts,
                 detail=f"{restarts} restarts ({phase})",
-                route="/plugins/kubernetes",
+                route="/p/kubernetes",
             )
         )
     return items
@@ -489,7 +489,7 @@ def _argo_attention_items(attention_apps: list[dict[str, Any]]) -> list[Attentio
                 target=name,
                 count=out_of_sync_count if out_of_sync_count > 0 else None,
                 detail=f"{sync_status} / {health_status}",
-                route="/plugins/gitops_argocd",
+                route="/p/gitops_argocd",
             )
         )
     return items
@@ -514,7 +514,7 @@ def _pve_attention_items(
                     target=host.host,
                     count=None,
                     detail=f"{round(host.mem_ratio * 100, 1)}% memory",
-                    route="/plugins/proxmox",
+                    route="/p/proxmox",
                 )
             )
         for pool in storages_by_host.get(host.host, []):
@@ -538,7 +538,7 @@ def _pve_attention_items(
                         target=target,
                         count=None,
                         detail=f"{round(used_fraction * 100, 1)}% used",
-                        route="/plugins/proxmox",
+                        route="/p/proxmox",
                     )
                 )
     return items
