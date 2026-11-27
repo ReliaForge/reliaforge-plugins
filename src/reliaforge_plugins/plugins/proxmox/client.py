@@ -139,7 +139,7 @@ class ProxmoxClient:
             raise ProxmoxUpstreamError("Proxmox resource not found", status_code=404)
         if response.status_code in {401, 403}:
             raise ProxmoxUpstreamError("Proxmox API rejected credentials", status_code=502)
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             raise ProxmoxUpstreamError(
                 f"Proxmox API returned HTTP {response.status_code}",
                 status_code=502,

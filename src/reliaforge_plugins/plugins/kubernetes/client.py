@@ -211,7 +211,7 @@ class KubernetesClient:
 
     @staticmethod
     def _raise_for_http_status(response: httpx.Response) -> None:
-        if response.status_code < 400:
+        if 200 <= response.status_code < 300:
             return
         if response.status_code == 404:
             raise KubeUpstreamError("Kubernetes resource not found", status_code=404)

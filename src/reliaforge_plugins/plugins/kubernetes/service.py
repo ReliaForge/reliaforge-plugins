@@ -19,7 +19,7 @@ from reliaforge_plugins._shared.guards import require_audit_recorder
 from reliaforge_plugins._shared.intents import IntentStore, RiskLevel
 from reliaforge_plugins._shared.sse import format_sse_event
 
-from .auth import load_kube_auth
+from .auth import KubeConfigError, load_kube_auth
 from .client import (
     KubeError,
     KubeNotConfiguredError,
@@ -373,7 +373,7 @@ class KubernetesService:
                 nodes_total=len(node_items),
                 last_poll_ok=True,
             )
-        except KubeError:
+        except (KubeError, KubeConfigError):
             self._snapshot = KubeHealthSnapshot(
                 configured=True,
                 nodes_ready=self._snapshot.nodes_ready,
