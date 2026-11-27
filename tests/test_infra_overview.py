@@ -266,6 +266,10 @@ def test_infra_overview_with_zero_optional_providers(monkeypatch: pytest.MonkeyP
             "nodes_total": 0,
             "pods_running": 0,
             "pods_total": 0,
+            "pods_succeeded": 0,
+            "pods_failed": 0,
+            "pods_pending": 0,
+            "pods_unhealthy": 0,
             "warning_events": 0,
             "restarting_pods": 0,
         }
@@ -430,6 +434,10 @@ def test_infra_overview_with_all_providers_and_optional_stop(
                 "nodes_total": 1,
                 "pods_running": 40,
                 "pods_total": 42,
+                "pods_succeeded": 0,
+                "pods_failed": 0,
+                "pods_pending": 0,
+                "pods_unhealthy": 0,
                 "warning_events": 2,
                 "restarting_pods": 0,
             }
@@ -708,16 +716,100 @@ def _cockpit_pve_handler(request: httpx.Request) -> httpx.Response:
 
 
 def _cockpit_k8s_handler(request: httpx.Request) -> httpx.Response:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    recent_ts = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    stale_ts = (now - timedelta(days=30)).isoformat().replace("+00:00", "Z")
+
     k8s_pods = [
         {
-            "metadata": {"name": f"pod-{idx}", "namespace": "default"},
+            "metadata": {"name": "pod-crash", "namespace": "default"},
             "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "app"}]},
             "status": {
-                "phase": "Running" if idx != 0 else "CrashLoopBackOff",
-                "containerStatuses": [{"ready": idx != 0, "restartCount": restarts}],
+                "phase": "Running",
+                "containerStatuses": [
+                    {
+                        "ready": False,
+                        "restartCount": 25,
+                        "lastState": {"terminated": {"finishedAt": recent_ts}},
+                        "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    }
+                ],
             },
-        }
-        for idx, restarts in enumerate([25, 8, 5, 3, 2, 1, 0])
+        },
+        {
+            "metadata": {"name": "pod-recent-1", "namespace": "default"},
+            "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [
+                    {
+                        "ready": True,
+                        "restartCount": 8,
+                        "lastState": {"terminated": {"finishedAt": recent_ts}},
+                    }
+                ],
+            },
+        },
+        {
+            "metadata": {"name": "pod-recent-2", "namespace": "default"},
+            "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [
+                    {
+                        "ready": True,
+                        "restartCount": 3,
+                        "lastState": {"terminated": {"finishedAt": recent_ts}},
+                    }
+                ],
+            },
+        },
+        {
+            "metadata": {"name": "pod-stale", "namespace": "default"},
+            "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [
+                    {
+                        "ready": True,
+                        "restartCount": 47,
+                        "lastState": {"terminated": {"finishedAt": stale_ts}},
+                    }
+                ],
+            },
+        },
+        {
+            "metadata": {"name": "pod-pull", "namespace": "default"},
+            "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Pending",
+                "containerStatuses": [
+                    {
+                        "ready": False,
+                        "restartCount": 0,
+                        "state": {"waiting": {"reason": "ImagePullBackOff"}},
+                    }
+                ],
+            },
+        },
+        {
+            "metadata": {"name": "pod-job-done", "namespace": "default"},
+            "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "job"}]},
+            "status": {
+                "phase": "Succeeded",
+                "containerStatuses": [{"ready": False, "restartCount": 0}],
+            },
+        },
+        {
+            "metadata": {"name": "pod-healthy", "namespace": "default"},
+            "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"ready": True, "restartCount": 0}],
+            },
+        },
     ]
     k8s_routes: dict[str, Any] = {
         "/api/v1/nodes": {
@@ -925,10 +1017,14 @@ def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
             assert providers["kubernetes"]["metrics"] == {
                 "nodes_ready": 1,
                 "nodes_total": 1,
-                "pods_running": 6,
+                "pods_running": 5,
                 "pods_total": 7,
+                "pods_succeeded": 1,
+                "pods_failed": 0,
+                "pods_pending": 1,
+                "pods_unhealthy": 2,
                 "warning_events": 0,
-                "restarting_pods": 6,
+                "restarting_pods": 3,
             }
             assert providers["observability"]["metrics"] == {
                 "firing": 1,
@@ -963,7 +1059,7 @@ def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
             assert guests[102]["k8s_node_detail"] == {
                 "name": "homelab-k3s-01",
                 "ready": True,
-                "pods_running": 6,
+                "pods_running": 5,
                 "pods_total": 7,
                 "cpu_ratio": 0.25,
                 "mem_ratio": 0.5,
@@ -974,12 +1070,20 @@ def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
             assert attention_by_id["alert:fp-real"]["route"] == "/p/observability"
             assert "alert:fp-watchdog" not in attention_by_id
             assert "alert:fp-inhibitor" not in attention_by_id
-            pod_attention = [
-                item for item in snap["attention_items"] if item["kind"] == "pod_restarts"
-            ]
-            assert [item["count"] for item in pod_attention] == [25, 8, 5, 3, 2]
-            assert pod_attention[0]["severity"] == "danger"
-            assert pod_attention[0]["route"] == "/p/kubernetes"
+            assert "k8s-pod:default/pod-stale" not in attention_by_id
+            assert "k8s-pod:default/pod-job-done" not in attention_by_id
+            assert "k8s-pod:default/pod-healthy" not in attention_by_id
+            assert attention_by_id["k8s-pod:default/pod-crash"]["severity"] == "danger"
+            assert attention_by_id["k8s-pod:default/pod-crash"]["detail"] == "CrashLoopBackOff"
+            assert attention_by_id["k8s-pod:default/pod-pull"]["severity"] == "danger"
+            assert attention_by_id["k8s-pod:default/pod-pull"]["kind"] == "pod_unhealthy"
+            assert attention_by_id["k8s-pod:default/pod-pull"]["detail"] == "ImagePullBackOff"
+            assert attention_by_id["k8s-pod:default/pod-recent-1"]["severity"] == "warning"
+            assert attention_by_id["k8s-pod:default/pod-recent-1"]["count"] == 8
+            assert attention_by_id["k8s-pod:default/pod-recent-1"]["detail"] == "8 restarts"
+            assert attention_by_id["k8s-pod:default/pod-recent-2"]["severity"] == "warning"
+            assert attention_by_id["k8s-pod:default/pod-recent-2"]["route"] == "/p/kubernetes"
+            assert all("(Running)" not in item["detail"] for item in snap["attention_items"])
             assert "argocd-app:media-stack" in attention_by_id
             assert attention_by_id["argocd-app:media-stack"]["route"] == "/p/gitops_argocd"
             assert "pve-mem:pve" in attention_by_id

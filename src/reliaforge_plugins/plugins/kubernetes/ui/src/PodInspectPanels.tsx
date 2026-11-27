@@ -103,15 +103,15 @@ function PodInspectSheetInner({
 
   return (
     <div data-rf-plugin="kubernetes" className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5">
-        <div className="flex items-center gap-1.5" role="tablist">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line">
+        <div className="flex items-center gap-1" role="tablist">
           <button
             type="button"
             role="tab"
             aria-selected={tab === "logs"}
             onClick={() => onTabChange("logs")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-              tab === "logs" ? "bg-accent-soft text-accent" : "text-muted hover:bg-neutral-soft hover:text-ink"
+            className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              tab === "logs" ? "border-accent text-ink" : "border-transparent text-muted hover:text-ink"
             }`}
           >
             <ScrollText className="h-3.5 w-3.5" aria-hidden="true" />
@@ -123,8 +123,8 @@ function PodInspectSheetInner({
               role="tab"
               aria-selected={tab === "exec"}
               onClick={() => onTabChange("exec")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                tab === "exec" ? "bg-accent-soft text-accent" : "text-muted hover:bg-neutral-soft hover:text-ink"
+              className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+                tab === "exec" ? "border-accent text-ink" : "border-transparent text-muted hover:text-ink"
               }`}
             >
               <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
@@ -133,7 +133,7 @@ function PodInspectSheetInner({
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 pb-1.5 text-xs">
           <label className="inline-flex items-center gap-1.5">
             <span className="text-muted">{copy.containerLabel}</span>
             <select
@@ -219,7 +219,12 @@ function PodInspectSheetInner({
         </div>
       ) : (
         <div data-testid="k8s-pod-exec-panel">
-          <TerminalPane title={`${pod.namespace}/${pod.name} (${shell})`} connection={connection} />
+          <TerminalPane
+            title={`${pod.namespace}/${pod.name} (${shell})`}
+            connection={connection}
+            className="h-[calc(100vh-11.5rem)] min-h-[480px]"
+            minHeight={420}
+          />
         </div>
       )}
     </div>

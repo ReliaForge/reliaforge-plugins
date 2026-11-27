@@ -27,6 +27,10 @@ export interface K8sSummaryResponse {
     namespaces: number
     pods_running: number
     pods_total: number
+    pods_succeeded?: number
+    pods_failed?: number
+    pods_pending?: number
+    pods_unhealthy?: number
     deployments: number
     warning_events: number
   }
@@ -73,6 +77,8 @@ export interface K8sPod {
   exec_allowed: boolean
   delete_allowed: boolean
   created_at: string
+  last_terminated_at?: string | null
+  waiting_reason?: string | null
 }
 
 export interface K8sPodsResponse {

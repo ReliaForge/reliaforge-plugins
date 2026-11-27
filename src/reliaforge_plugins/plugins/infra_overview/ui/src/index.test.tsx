@@ -22,7 +22,7 @@ const mockSnapshot = {
       id: "kubernetes",
       status: "degraded",
       summary: "1/1 ready, 1 warning",
-      metrics: { nodes_ready: 1, nodes_total: 1, pods_running: 40, pods_total: 42, warning_events: 1, restarting_pods: 2 },
+      metrics: { nodes_ready: 1, nodes_total: 1, pods_running: 40, pods_total: 72, warning_events: 1, restarting_pods: 0 },
     },
     {
       id: "observability",
@@ -40,11 +40,11 @@ const mockSnapshot = {
     {
       id: "k8s-pod:default/api-0",
       source: "kubernetes",
-      severity: "danger" as const,
+      severity: "warning" as const,
       kind: "pod_restarts",
       target: "default/api-0",
-      count: 25,
-      detail: "25 restarts (CrashLoopBackOff)",
+      count: 3,
+      detail: "3 restarts",
       route: "/p/kubernetes",
     },
   ],
@@ -67,7 +67,7 @@ const mockSnapshot = {
             name: "node-01",
             ready: true,
             pods_running: 40,
-            pods_total: 42,
+            pods_total: 72,
             cpu_ratio: 0.25,
             mem_ratio: 0.6,
           },
@@ -85,7 +85,16 @@ const mockSnapshot = {
       ],
     },
   ],
-  kubernetes: { nodes_ready: 1, nodes_total: 1, pods_running: 40, pods_total: 42, warning_events: 1, restarting_pods: 2 },
+  kubernetes: {
+    nodes_ready: 1,
+    nodes_total: 1,
+    pods_running: 40,
+    pods_total: 72,
+    pods_succeeded: 32,
+    pods_unhealthy: 0,
+    warning_events: 1,
+    restarting_pods: 0,
+  },
   alerts: null,
   argocd: { total: 10, synced: 10, healthy: 10, out_of_sync: 0, degraded: 0 },
   recent_audit: [
@@ -140,7 +149,7 @@ describe("infra_overview plugin UI", () => {
     expect(plugin.overviewWidgets?.[0].id).toBe("infra-health")
   })
 
-  it("renders attention strip, 5 KPI tiles, nested 7/5 topology + catalog, and navigates on click", async () => {
+  it("renders quick links menu, warning-toned attention strip, 5 KPI tiles, localized catalog, and navigates on click", async () => {
     resetTestSdk({
       locale: "zh",
       apiFetch: vi.fn(async () => mockSnapshot),
@@ -154,22 +163,36 @@ describe("infra_overview plugin UI", () => {
       </MemoryRouter>,
     )
 
-    expect(await screen.findByTestId("infra-attention-strip")).toHaveTextContent("25 次重启 (CrashLoopBackOff)")
+    const attnStrip = await screen.findByTestId("infra-attention-strip")
+    expect(attnStrip).toHaveTextContent("3 次重启")
+    expect(attnStrip).toHaveClass("border-warning/35")
+    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("1 项需关注")
     expect(screen.queryByTestId("infra-providers")).toBeNull()
+
+    const quickLinks = screen.getByTestId("infra-quick-links")
+    fireEvent.click(within(quickLinks).getByRole("button", { name: "快捷入口" }))
+    expect(within(quickLinks).getByRole("menuitem", { name: "Grafana" })).toHaveAttribute(
+      "href",
+      "https://grafana.example.com",
+    )
 
     const kpis = screen.getByTestId("infra-summary-tiles")
     expect(kpis).toHaveTextContent("12%")
-    expect(kpis).toHaveTextContent("40 / 42")
+    expect(kpis).toHaveTextContent("40 运行中")
+    expect(kpis).toHaveTextContent("32 已完成")
     expect(kpis).toHaveTextContent("不可用")
 
     const topology = screen.getByTestId("infra-topology")
     expect(topology).toHaveTextContent("cluster-01")
     expect(topology).toHaveTextContent("node-01")
-    expect(topology).toHaveTextContent("40/42 Pods")
+    expect(topology).toHaveTextContent("40/72 Pods")
+    expect(screen.getByTestId("infra-recent-audit")).toHaveTextContent("rollout_restart")
 
     const catalog = screen.getByTestId("infra-catalog")
+    expect(catalog).toHaveTextContent("1/1 就绪")
+    expect(catalog).toHaveTextContent("打开")
     expect(catalog).toHaveTextContent("FNOS NAS")
-    expect(catalog).toHaveTextContent("QEMU 101 · running")
+    expect(catalog).toHaveTextContent("QEMU 101 · 运行中")
 
     fireEvent.click(screen.getByText("default/api-0"))
     expect(screen.getByTestId("current-route")).toHaveTextContent("/p/kubernetes")

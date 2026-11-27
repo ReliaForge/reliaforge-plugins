@@ -18,6 +18,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Boxes,
+  ChevronDown,
   CornerDownRight,
   ExternalLink,
   RefreshCw,
@@ -30,6 +31,7 @@ import { getInfraCopy, type InfraCopy } from "./i18n"
 import type {
   AttentionItem,
   CatalogItem,
+  DeepLink,
   InfraSnapshotResponse,
   ProviderSummary,
   RecentAuditItem,
@@ -56,9 +58,7 @@ function formatProviderMetrics(provider: ProviderSummary, locale: SdkLocale, cop
   if (provider.id === "proxmox" && "nodes" in m && "guests" in m) {
     const nWord = m.nodes === 1 ? copy.nodeWord : copy.nodesWord
     const gWord = m.guests === 1 ? copy.guestWord : copy.guestsWord
-    return locale === "zh"
-      ? `${m.nodes} ${nWord} · ${m.guests} ${gWord}`
-      : `${m.nodes} ${nWord} · ${m.guests} ${gWord}`
+    return `${m.nodes} ${nWord} · ${m.guests} ${gWord}`
   }
   if (provider.id === "kubernetes" && "nodes_total" in m && "pods_total" in m) {
     return `${m.nodes_ready}/${m.nodes_total} ${copy.nodesWord} · ${m.pods_running}/${m.pods_total} ${copy.podsWord}`
@@ -84,6 +84,7 @@ function formatProviderMetrics(provider: ProviderSummary, locale: SdkLocale, cop
 function attentionKindLabel(kind: string, copy: InfraCopy): string {
   if (kind === "alert") return copy.attnKindAlert
   if (kind === "pod_restarts") return copy.attnKindPodRestarts
+  if (kind === "pod_unhealthy") return copy.attnKindPodUnhealthy
   if (kind === "argocd_app") return copy.attnKindArgoApp
   if (kind === "node_memory") return copy.attnKindNodeMem
   if (kind === "storage_pool") return copy.attnKindStoragePool
@@ -91,23 +92,40 @@ function attentionKindLabel(kind: string, copy: InfraCopy): string {
 }
 
 function formatAttentionDetail(item: AttentionItem, locale: SdkLocale): string {
-  if (locale !== "zh") return item.detail
+  const cleaned = item.detail.replace(/\s*\(Running\)\s*/gi, "").trim()
   if (item.kind === "pod_restarts" && typeof item.count === "number") {
-    const phaseMatch = /\(([^)]+)\)/.exec(item.detail)
-    return phaseMatch ? `${item.count} 次重启 (${phaseMatch[1]})` : `${item.count} 次重启`
+    const base = locale === "zh" ? `${item.count} 次重启` : `${item.count} restarts`
+    if (!cleaned || /^\d+\s*restarts$/i.test(cleaned)) return base
+    const phaseMatch = /\(([^)]+)\)/.exec(cleaned)
+    return phaseMatch ? `${base} (${phaseMatch[1]})` : `${base} · ${cleaned}`
   }
+  if (locale !== "zh") return cleaned
   if (item.kind === "node_memory") {
-    return item.detail.replace(/\s*memory$/i, " 内存")
+    return cleaned.replace(/\s*memory$/i, " 内存")
   }
   if (item.kind === "storage_pool") {
-    return item.detail.replace(/\s*used$/i, " 已用")
+    return cleaned.replace(/\s*used$/i, " 已用")
   }
-  return item.detail
+  return cleaned
 }
 
-function formatCatalogSummary(item: CatalogItem, copy: InfraCopy): string {
+function formatCatalogSummary(item: CatalogItem, locale: SdkLocale, copy: InfraCopy): string {
   if (item.summary === "Workload unavailable") return copy.unavailable
+  if (locale !== "zh") return item.summary
   return item.summary
+    .replace(/\bReady\b/g, "就绪")
+    .replace(/·\s*running\b/gi, "· 运行中")
+    .replace(/·\s*stopped\b/gi, "· 已停止")
+    .replace(/·\s*paused\b/gi, "· 已暂停")
+}
+
+function localizeLinkLabel(label: string, locale: SdkLocale): string {
+  if (locale !== "zh") return label
+  const normalized = label.trim().toLowerCase()
+  if (normalized === "open") return "打开"
+  if (normalized === "docs") return "文档"
+  if (normalized === "dashboard") return "面板"
+  return label
 }
 
 function activateOnEnterOrSpace(event: KeyboardEvent<HTMLElement>, action?: () => void) {
@@ -115,6 +133,69 @@ function activateOnEnterOrSpace(event: KeyboardEvent<HTMLElement>, action?: () =
   if (event.key !== "Enter" && event.key !== " ") return
   event.preventDefault()
   action()
+}
+
+function QuickLinksMenu({ links, label }: { links: DeepLink[]; label: string }) {
+  const [open, setOpen] = useState(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (!containerRef.current?.contains(event.target as Node | null)) {
+        setOpen(false)
+      }
+    }
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false)
+    }
+    window.addEventListener("pointerdown", onPointerDown)
+    window.addEventListener("keydown", onKeyDown)
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown)
+      window.removeEventListener("keydown", onKeyDown)
+    }
+  }, [open])
+
+  if (links.length === 0) return null
+
+  return (
+    <div ref={containerRef} className="relative" data-testid="infra-quick-links">
+      <Button
+        type="button"
+        variant="secondary"
+        size="small"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="h-8 gap-1 px-2.5 text-xs"
+      >
+        <span>{label}</span>
+        <ChevronDown className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+      </Button>
+      {open ? (
+        <div
+          role="menu"
+          className="absolute right-0 z-30 mt-1 min-w-[11rem] rounded-md border border-line bg-panel p-1 shadow-lift"
+        >
+          {links.map((link) => (
+            <a
+              key={link.href}
+              href={link.href}
+              target="_blank"
+              rel="noreferrer"
+              role="menuitem"
+              onClick={() => setOpen(false)}
+              className="flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
+            >
+              <span className="truncate">{link.label}</span>
+              <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
+            </a>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
 }
 
 function MiniBar({ label, ratio }: { label: string; ratio: number | null | undefined }) {
@@ -202,12 +283,18 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
           label={copy.k8sTile}
           value={
             k8sAvailable && snapshot.kubernetes
-              ? `${snapshot.kubernetes.pods_running} / ${snapshot.kubernetes.pods_total}`
+              ? (snapshot.kubernetes.pods_succeeded ?? 0) > 0
+                ? `${snapshot.kubernetes.pods_running} ${copy.runningWord}`
+                : `${snapshot.kubernetes.pods_running} / ${snapshot.kubernetes.pods_total}`
               : copy.unavailable
           }
           detail={
             k8sAvailable && snapshot.kubernetes
-              ? `${snapshot.kubernetes.nodes_ready}/${snapshot.kubernetes.nodes_total} ${copy.nodesWord} · ${snapshot.kubernetes.warning_events} ${copy.warningsWord}`
+              ? `${snapshot.kubernetes.nodes_ready}/${snapshot.kubernetes.nodes_total} ${copy.nodesWord}${
+                  (snapshot.kubernetes.pods_succeeded ?? 0) > 0
+                    ? ` · ${snapshot.kubernetes.pods_succeeded} ${copy.succeededWord}`
+                    : ` · ${snapshot.kubernetes.warning_events} ${copy.warningsWord}`
+                }`
               : undefined
           }
         />
@@ -407,7 +494,7 @@ function TopologyPanel({
 }) {
   return (
     <section
-      className="overflow-hidden rounded-lg border border-line bg-panel shadow-panel lg:col-span-7"
+      className="overflow-hidden rounded-lg border border-line bg-panel shadow-panel"
       data-testid="infra-topology"
     >
       <div className="flex items-center justify-between border-b border-line bg-panel-inset px-3.5 py-2">
@@ -463,6 +550,7 @@ function CatalogPanel({
   categories,
   categoryFilter,
   searchQuery,
+  locale,
   copy,
   onCategoryChange,
   onSearchChange,
@@ -471,6 +559,7 @@ function CatalogPanel({
   categories: string[]
   categoryFilter: string
   searchQuery: string
+  locale: SdkLocale
   copy: InfraCopy
   onCategoryChange: (cat: string) => void
   onSearchChange: (q: string) => void
@@ -541,23 +630,26 @@ function CatalogPanel({
                   <Badge tone="neutral">{item.category}</Badge>
                   <Status value={item.status} />
                 </div>
-                <p className="truncate text-[11px] text-muted">{formatCatalogSummary(item, copy)}</p>
+                <p className="truncate text-[11px] text-muted">{formatCatalogSummary(item, locale, copy)}</p>
               </div>
               {item.links.length > 0 ? (
                 <div className="flex shrink-0 items-center gap-1">
-                  {item.links.map((link) => (
-                    <a
-                      key={link.href}
-                      href={link.href}
-                      target="_blank"
-                      rel="noreferrer"
-                      title={link.label}
-                      className="inline-flex h-7 items-center gap-1 rounded border border-line bg-panel px-2 text-[11px] font-medium text-ink transition-colors hover:bg-neutral-soft"
-                    >
-                      <ExternalLink className="h-3 w-3 text-accent" aria-hidden="true" />
-                      <span>{link.label}</span>
-                    </a>
-                  ))}
+                  {item.links.map((link) => {
+                    const text = localizeLinkLabel(link.label, locale)
+                    return (
+                      <a
+                        key={link.href}
+                        href={link.href}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={text}
+                        className="inline-flex h-7 items-center gap-1 rounded border border-line bg-panel px-2 text-[11px] font-medium text-ink transition-colors hover:bg-neutral-soft"
+                      >
+                        <span>{text}</span>
+                        <ExternalLink className="h-3 w-3 text-muted" aria-hidden="true" />
+                      </a>
+                    )
+                  })}
                 </div>
               ) : null}
             </div>
@@ -689,6 +781,22 @@ export function InfraOverviewPage(_props: PluginPageProps) {
     ? snapshot.topology[0].host
     : snapshot.topology.map((h) => `${h.host} ${(h.mem_ratio * 100).toFixed(0)}%`).join(" · ")
 
+  const k8sSnap = snapshot.kubernetes
+  const k8sSucceeded = k8sSnap?.pods_succeeded ?? 0
+  const k8sUnhealthy = k8sSnap?.pods_unhealthy ?? 0
+  const k8sValue = k8sAvailable && k8sSnap
+    ? k8sSucceeded > 0
+      ? `${k8sSnap.pods_running} ${copy.runningWord}`
+      : `${k8sSnap.pods_running} / ${k8sSnap.pods_total}`
+    : copy.unavailable
+  const k8sDetail = k8sAvailable && k8sSnap
+    ? `${k8sSnap.nodes_ready}/${k8sSnap.nodes_total} ${copy.nodesWord}${
+        k8sSucceeded > 0
+          ? ` · ${k8sSucceeded} ${copy.succeededWord}`
+          : ` · ${k8sSnap.warning_events} ${copy.warningsWord}`
+      }`
+    : undefined
+
   const go = (route: string) => navigate(pathFor(route))
 
   return (
@@ -714,19 +822,8 @@ export function InfraOverviewPage(_props: PluginPageProps) {
           </>
         }
         actions={
-          <div className="flex flex-wrap items-center gap-1.5">
-            {snapshot.platform_links.map((link) => (
-              <a
-                key={link.href}
-                href={link.href}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                <span>{link.label}</span>
-              </a>
-            ))}
+          <div className="flex items-center gap-1.5">
+            <QuickLinksMenu links={snapshot.platform_links} label={copy.quickLinks} />
             <Button
               type="button"
               variant="secondary"
@@ -784,21 +881,9 @@ export function InfraOverviewPage(_props: PluginPageProps) {
         />
         <StatTile
           label={copy.k8sTile}
-          value={
-            k8sAvailable && snapshot.kubernetes
-              ? `${snapshot.kubernetes.pods_running} / ${snapshot.kubernetes.pods_total}`
-              : copy.unavailable
-          }
-          tone={k8sAvailable && (snapshot.kubernetes?.restarting_pods ?? 0) > 0 ? "warning" : "default"}
-          detail={
-            k8sAvailable && snapshot.kubernetes
-              ? `${snapshot.kubernetes.nodes_ready}/${snapshot.kubernetes.nodes_total} ${copy.nodesWord} · ${
-                  (snapshot.kubernetes.restarting_pods ?? 0) > 0
-                    ? `${snapshot.kubernetes.restarting_pods} ${copy.restartingWord}`
-                    : `${snapshot.kubernetes.warning_events} ${copy.warningsWord}`
-                }`
-              : undefined
-          }
+          value={k8sValue}
+          tone={k8sAvailable && k8sUnhealthy > 0 ? "warning" : "default"}
+          detail={k8sDetail}
           role={k8sAvailable ? "link" : undefined}
           tabIndex={k8sAvailable ? 0 : undefined}
           onClick={k8sAvailable ? () => go("/p/kubernetes") : undefined}
@@ -852,24 +937,26 @@ export function InfraOverviewPage(_props: PluginPageProps) {
       </StatGrid>
 
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
-        <TopologyPanel
-          hosts={snapshot.topology}
-          copy={copy}
-          onOpenProxmox={() => go("/p/proxmox")}
-          onOpenK8s={() => go("/p/kubernetes")}
-        />
+        <div className="flex flex-col gap-4 lg:col-span-7">
+          <TopologyPanel
+            hosts={snapshot.topology}
+            copy={copy}
+            onOpenProxmox={() => go("/p/proxmox")}
+            onOpenK8s={() => go("/p/kubernetes")}
+          />
+          <RecentAuditStrip entries={snapshot.recent_audit} copy={copy} />
+        </div>
         <CatalogPanel
           items={filteredCatalog}
           categories={categories}
           categoryFilter={categoryFilter}
           searchQuery={searchQuery}
+          locale={locale}
           copy={copy}
           onCategoryChange={setCategoryFilter}
           onSearchChange={setSearchQuery}
         />
       </div>
-
-      <RecentAuditStrip entries={snapshot.recent_audit} copy={copy} />
     </div>
   )
 }

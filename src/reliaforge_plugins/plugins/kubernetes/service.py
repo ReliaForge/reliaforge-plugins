@@ -60,6 +60,7 @@ from .settings import KubernetesSettings
 
 _SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
 _SECRET_LAST_APPLIED_ANNOTATION = "kubectl.kubernetes.io/last-applied-configuration"
+_UNHEALTHY_WAITING_REASONS = frozenset({"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull"})
 
 _RESOURCE_ENDPOINTS: dict[str, tuple[str, str]] = {
     "Deployment": ("/apis/apps/v1", "deployments"),
@@ -290,6 +291,91 @@ def sanitize_manifest(
     return sanitized, redacted
 
 
+def _parse_rfc3339(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _latest_terminated_at(statuses: list[Any]) -> str | None:
+    latest_dt: datetime | None = None
+    latest_raw: str | None = None
+    for st in statuses:
+        if not isinstance(st, Mapping):
+            continue
+        finished_raw = _submap(_submap(st, "lastState"), "terminated").get("finishedAt")
+        finished_dt = _parse_rfc3339(finished_raw)
+        if finished_dt is not None and (latest_dt is None or finished_dt > latest_dt):
+            latest_dt = finished_dt
+            latest_raw = str(finished_raw).strip()
+    return latest_raw
+
+
+def _pick_waiting_reason(statuses: list[Any]) -> str | None:
+    selected: str | None = None
+    for st in statuses:
+        if not isinstance(st, Mapping):
+            continue
+        raw_reason = _submap(_submap(st, "state"), "waiting").get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            continue
+        candidate = raw_reason.strip()
+        if candidate in _UNHEALTHY_WAITING_REASONS:
+            return candidate
+        if selected is None:
+            selected = candidate
+    return selected
+
+
+def _extract_pod_container_diagnostics(
+    status_obj: Mapping[str, Any],
+) -> tuple[int, int, str | None, str | None]:
+    container_statuses = _sublist(status_obj, "containerStatuses")
+    ready_count = 0
+    restarts = 0
+    for st in container_statuses:
+        if isinstance(st, Mapping):
+            ready_count += int(bool(st.get("ready", False)))
+            restarts += int(st.get("restartCount", 0) or 0)
+
+    all_statuses = [*container_statuses, *_sublist(status_obj, "initContainerStatuses")]
+    return (
+        ready_count,
+        restarts,
+        _latest_terminated_at(all_statuses),
+        _pick_waiting_reason(all_statuses),
+    )
+
+
+def _count_pod_summary_states(pods: list[Mapping[str, Any]]) -> dict[str, int]:
+    counts = {
+        "pods_running": 0,
+        "pods_succeeded": 0,
+        "pods_failed": 0,
+        "pods_pending": 0,
+        "pods_unhealthy": 0,
+    }
+    for pod in pods:
+        status_obj = _submap(pod, "status")
+        phase = str(status_obj.get("phase") or "Unknown")
+        _, _, _, waiting_reason = _extract_pod_container_diagnostics(status_obj)
+        if phase == "Running":
+            counts["pods_running"] += 1
+        elif phase == "Succeeded":
+            counts["pods_succeeded"] += 1
+        elif phase == "Failed":
+            counts["pods_failed"] += 1
+        elif phase == "Pending":
+            counts["pods_pending"] += 1
+        if phase not in {"Running", "Succeeded"} or waiting_reason in _UNHEALTHY_WAITING_REASONS:
+            counts["pods_unhealthy"] += 1
+    return counts
+
+
 def _canonical_resource_kind(raw_kind: str) -> str:
     canonical = _KIND_CANONICAL_BY_LOWER.get(raw_kind.strip().lower())
     if canonical is None:
@@ -432,7 +518,7 @@ class KubernetesService:
         )
         nodes = [self._build_node_summary(item, metrics_map) for item in self._items(nodes_doc)]
         pods = self._items(pods_doc)
-        pods_running = sum(1 for pod in pods if _submap(pod, "status").get("phase") == "Running")
+        pod_counts = _count_pod_summary_states(pods)
         return KubeSummaryResponse(
             cluster_name=self._settings.cluster_name,
             configured=True,
@@ -441,8 +527,12 @@ class KubernetesService:
             nodes=sorted(nodes, key=lambda n: n.name),
             counts=KubeSummaryCounts(
                 namespaces=len(self._items(ns_doc)),
-                pods_running=pods_running,
+                pods_running=pod_counts["pods_running"],
                 pods_total=len(pods),
+                pods_succeeded=pod_counts["pods_succeeded"],
+                pods_failed=pod_counts["pods_failed"],
+                pods_pending=pod_counts["pods_pending"],
+                pods_unhealthy=pod_counts["pods_unhealthy"],
                 deployments=len(self._items(deps_doc)),
                 warning_events=len(self._items(events_doc)),
             ),
@@ -622,18 +712,17 @@ class KubernetesService:
             for c in _sublist(spec, "containers")
             if isinstance(c, Mapping) and "name" in c
         ]
-        ready_count = 0
-        restarts = 0
-        for st in _sublist(status_obj, "containerStatuses"):
-            if isinstance(st, Mapping):
-                ready_count += int(bool(st.get("ready", False)))
-                restarts += int(st.get("restartCount", 0) or 0)
+        ready_count, restarts, last_terminated_at, waiting_reason = (
+            _extract_pod_container_diagnostics(status_obj)
+        )
         return KubePodItem(
             namespace=namespace,
             name=str(meta.get("name") or ""),
             phase=str(status_obj.get("phase") or "Unknown"),
             ready=f"{ready_count}/{len(containers)}",
             restarts=restarts,
+            last_terminated_at=last_terminated_at,
+            waiting_reason=waiting_reason,
             node_name=str(spec["nodeName"]) if spec.get("nodeName") else None,
             pod_ip=str(status_obj["podIP"]) if status_obj.get("podIP") else None,
             containers=containers,
@@ -877,6 +966,7 @@ class KubernetesService:
         text = await self.client.get_text(
             f"/api/v1/namespaces/{safe_ns}/pods/{safe_pod}/log",
             params=params,
+            headers={"Accept": "text/plain, */*"},
         )
         return KubePodLogsResponse(
             namespace=safe_ns,
@@ -915,6 +1005,7 @@ class KubernetesService:
             async with self.client.stream_lines(
                 f"/api/v1/namespaces/{safe_ns}/pods/{safe_pod}/log",
                 params=params,
+                headers={"Accept": "text/plain, */*"},
             ) as resp:
                 async for line in resp.aiter_lines():
                     yield format_sse_event(json.dumps({"line": line}), event="log")

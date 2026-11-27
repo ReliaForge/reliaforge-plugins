@@ -131,7 +131,9 @@ describe("kubernetes plugin UI", () => {
     expect(countsBar).toContainElement(screen.getByTestId("k8s-nodes-grid"))
     expect(countsBar).toHaveTextContent("node-01")
 
-    expect(await screen.findByTestId("k8s-workloads-table")).toHaveTextContent("Argo CD: web-app")
+    const workloadsTable = await screen.findByTestId("k8s-workloads-table")
+    expect(workloadsTable).toHaveTextContent("web-app")
+    expect(workloadsTable).not.toHaveTextContent("Argo CD: web-app")
 
     fireEvent.click(screen.getByRole("button", { name: "Manifest" }))
     const manifestSheet = await screen.findByTestId("k8s-manifest-drawer")

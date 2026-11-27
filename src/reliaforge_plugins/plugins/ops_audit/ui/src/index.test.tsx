@@ -70,11 +70,9 @@ describe("ops_audit plugin UI", () => {
     const headerMeta = screen.getByTestId("page-header-meta")
     expect(headerMeta).toHaveTextContent("24h 2 actions")
     expect(headerMeta).toHaveTextContent("1 failed")
+    expect(headerMeta).toHaveTextContent("5 total")
 
-    const summaryBar = screen.getByTestId("audit-summary-bar")
-    expect(summaryBar).not.toHaveTextContent("Memory Fallback")
-    expect(summaryBar).not.toHaveTextContent("Persistent SQLite")
-    expect(screen.getAllByTestId("stat-tile")).toHaveLength(4)
+    expect(screen.queryByTestId("audit-summary-bar")).toBeNull()
 
     expect(screen.getByTestId("audit-entries-table")).toHaveTextContent("deployment/default/web")
     expect(screen.queryByRole("button", { name: "Apply" })).toBeNull()
@@ -113,5 +111,71 @@ describe("ops_audit plugin UI", () => {
 
     expect(await screen.findByTestId("error-state")).toHaveTextContent("审计日志加载失败")
     expect(screen.getByTestId("error-state")).toHaveTextContent("audit offline")
+  })
+
+  it("formats known audit summaries cleanly in Chinese and keeps custom fallback", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/plugins/ops_audit/summary") {
+        return {
+          persistent: true,
+          total_entries: 3,
+          last_24h: { total: 3, succeeded: 3, failed: 0, blocked: 0 },
+        }
+      }
+      if (path.startsWith("/plugins/ops_audit/entries?")) {
+        return {
+          total: 3,
+          entries: [
+            {
+              id: "aud-1",
+              occurred_at: "2026-11-27T12:00:00Z",
+              actor: "operator",
+              plugin_id: "proxmox",
+              action_id: "lxc.terminal.open",
+              target: "pve/106",
+              risk: "sensitive",
+              status: "succeeded",
+              summary: "Opened LXC terminal session on pve/106",
+              metadata: {},
+            },
+            {
+              id: "aud-2",
+              occurred_at: "2026-11-27T12:05:00Z",
+              actor: "operator",
+              plugin_id: "proxmox",
+              action_id: "lxc.terminal.close",
+              target: "pve/106",
+              risk: "safe",
+              status: "succeeded",
+              summary: "Closed LXC terminal session on pve/106",
+              metadata: {},
+            },
+            {
+              id: "aud-3",
+              occurred_at: "2026-11-27T12:06:00Z",
+              actor: "operator",
+              plugin_id: "custom",
+              action_id: "custom.action",
+              target: "widget/1",
+              risk: "safe",
+              status: "succeeded",
+              summary: "Custom action note",
+              metadata: {},
+            },
+          ],
+        }
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+    resetTestSdk({ locale: "zh", apiFetch })
+
+    const Page = plugin.routes![0].element
+    render(<Page pluginId="ops_audit" />)
+
+    const table = await screen.findByTestId("audit-entries-table")
+    expect(table).toHaveTextContent("打开 LXC 终端 · pve/106")
+    expect(table).toHaveTextContent("关闭 LXC 终端 · pve/106")
+    expect(table).toHaveTextContent("Custom action note")
+    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("共 3 条")
   })
 })

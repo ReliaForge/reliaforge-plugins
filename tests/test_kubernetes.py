@@ -97,9 +97,34 @@ def _k8s_get_fixtures() -> dict[str, Any]:
                     "status": {
                         "phase": "Running",
                         "podIP": "198.51.100.20",
-                        "containerStatuses": [{"ready": True, "restartCount": 1}],
+                        "initContainerStatuses": [
+                            {
+                                "name": "init-db",
+                                "lastState": {"terminated": {"finishedAt": "2026-11-27T17:00:00Z"}},
+                                "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                            }
+                        ],
+                        "containerStatuses": [
+                            {
+                                "ready": True,
+                                "restartCount": 1,
+                                "lastState": {"terminated": {"finishedAt": "2026-11-27T16:00:00Z"}},
+                            }
+                        ],
                     },
-                }
+                },
+                {
+                    "metadata": {
+                        "name": "nightly-job-1",
+                        "namespace": "default",
+                        "creationTimestamp": "2026-11-01T00:00:00Z",
+                    },
+                    "spec": {"nodeName": "node-01", "containers": [{"name": "job"}]},
+                    "status": {
+                        "phase": "Succeeded",
+                        "containerStatuses": [{"ready": False, "restartCount": 0}],
+                    },
+                },
             ]
         },
         "/api/v1/namespaces/default/pods/web-abc": {
@@ -263,6 +288,8 @@ def _k8s_response_for_get(
     query: str,
     fixtures: dict[str, Any],
     *,
+    accept_header: str = "",
+    recorded_log_accepts: list[str] | None = None,
     disable_optional_crds: bool,
     fail_nodes: bool,
 ) -> httpx.Response:
@@ -275,6 +302,10 @@ def _k8s_response_for_get(
     ):
         return httpx.Response(404, json={"reason": "NotFound"})
     if path == "/api/v1/namespaces/default/pods/web-abc/log":
+        if recorded_log_accepts is not None:
+            recorded_log_accepts.append(accept_header)
+        if "text/plain" not in accept_header:
+            return httpx.Response(406, json={"message": "Not Acceptable"})
         text = "line-1\nline-2\n" if "follow=true" in query else "hist-1\nhist-2\n"
         return httpx.Response(200, text=text)
     if path == "/api/v1/namespaces/default/pods":
@@ -288,6 +319,7 @@ def _build_k8s_mock_transport(
     *,
     seen_tokens: list[str] | None = None,
     recorded_mutations: list[tuple[str, str, Any]] | None = None,
+    recorded_log_accepts: list[str] | None = None,
     disable_optional_crds: bool = False,
     fail_nodes: bool = False,
 ) -> httpx.MockTransport:
@@ -305,6 +337,8 @@ def _build_k8s_mock_transport(
                 path,
                 str(request.url.query),
                 fixtures,
+                accept_header=request.headers.get("accept", ""),
+                recorded_log_accepts=recorded_log_accepts,
                 disable_optional_crds=disable_optional_crds,
                 fail_nodes=fail_nodes,
             )
@@ -475,6 +509,11 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
         assert summary["nodes"][0]["cpu_capacity_cores"] == 8.0
         assert summary["nodes"][0]["mem_usage_bytes"] == 8_000_000_000
         assert summary["counts"]["pods_running"] == 1
+        assert summary["counts"]["pods_succeeded"] == 1
+        assert summary["counts"]["pods_failed"] == 0
+        assert summary["counts"]["pods_pending"] == 0
+        assert summary["counts"]["pods_unhealthy"] == 1
+        assert summary["counts"]["pods_total"] == 2
 
         # Rotate projected SA token on disk and verify subsequent request picks up new token!
         token_file.write_text("example-sa-token-v2", encoding="utf-8")
@@ -497,8 +536,13 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
             "/api/v1/plugins/kubernetes/pods?namespace=default&label_selector=",
             headers=headers,
         ).json()
-        assert pods["pods"][0]["exec_allowed"] is True
-        assert pods["pods"][0]["delete_allowed"] is True
+        pod_map = {p["name"]: p for p in pods["pods"]}
+        assert pod_map["web-abc"]["exec_allowed"] is True
+        assert pod_map["web-abc"]["delete_allowed"] is True
+        assert pod_map["web-abc"]["last_terminated_at"] == "2026-11-27T17:00:00Z"
+        assert pod_map["web-abc"]["waiting_reason"] == "CrashLoopBackOff"
+        assert pod_map["nightly-job-1"]["phase"] == "Succeeded"
+        assert pod_map["nightly-job-1"]["waiting_reason"] is None
 
         network = client.get("/api/v1/plugins/kubernetes/network", headers=headers).json()
         assert network["gateway_api_available"] is True
@@ -566,8 +610,10 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
             loop.close()
         assert cap_sum.counts.deployments == 1
         assert len(cap_wk) == 2
-        assert len(cap_pods) == 1
-        assert cap_pods[0].restarts == 1
+        assert len(cap_pods) == 2
+        assert cap_pods[1].restarts == 1
+        assert cap_pods[1].last_terminated_at == "2026-11-27T17:00:00Z"
+        assert cap_pods[1].waiting_reason == "CrashLoopBackOff"
 
 
 def test_kubernetes_logs_sse_and_guarded_actions(
@@ -583,11 +629,15 @@ def test_kubernetes_logs_sse_and_guarded_actions(
     settings, alice_headers = _make_proxy_settings(enabled_plugins=["ops_audit", "kubernetes"])
     bob_headers = {**alice_headers, settings.proxy_identity_header: "sre-bob"}
     mutations: list[tuple[str, str, Any]] = []
+    log_accepts: list[str] = []
 
     app = create_app(settings)
     kube_plugin: Any = app.state.plugin_manager._records["kubernetes"].instance
     assert kube_plugin is not None
-    kube_plugin.http_transport = _build_k8s_mock_transport(recorded_mutations=mutations)
+    kube_plugin.http_transport = _build_k8s_mock_transport(
+        recorded_mutations=mutations,
+        recorded_log_accepts=log_accepts,
+    )
     kube_plugin.sse_ping_interval = 0.05
 
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
@@ -617,6 +667,8 @@ def test_kubernetes_logs_sse_and_guarded_actions(
         assert "event: log" in sse_resp.text
         assert "line-1" in sse_resp.text
         assert "event: end" in sse_resp.text
+        assert len(log_accepts) == 2
+        assert all("text/plain" in header for header in log_accepts)
 
         # Disallowed namespace -> 403
         denied = client.post(

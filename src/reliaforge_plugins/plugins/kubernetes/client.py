@@ -182,11 +182,12 @@ class KubernetesClient:
         path: str,
         *,
         params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> str:
         """Send an authenticated plain-text GET request (e.g. pod logs)."""
 
         client = await self._ensure_current_client()
-        req_headers = self._dynamic_headers({"Accept": "text/plain"})
+        req_headers = self._dynamic_headers({"Accept": "text/plain, */*", **(headers or {})})
         try:
             response = await client.get(path, params=params, headers=req_headers)
         except httpx.TimeoutException as exc:
@@ -205,11 +206,12 @@ class KubernetesClient:
         path: str,
         *,
         params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> AsyncIterator[httpx.Response]:
         """Open a streaming GET response with unbounded read timeout for SSE pod logs."""
 
         client = await self._ensure_current_client()
-        req_headers = self._dynamic_headers({"Accept": "text/plain"})
+        req_headers = self._dynamic_headers({"Accept": "text/plain, */*", **(headers or {})})
         t = self._settings.request_timeout_seconds
         stream_timeout = httpx.Timeout(connect=t, read=None, write=t, pool=t)
         try:

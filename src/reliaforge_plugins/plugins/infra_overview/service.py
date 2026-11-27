@@ -38,6 +38,8 @@ from .settings import InfraOverviewSettings
 _T = TypeVar("_T")
 _PVE_PRESSURE_WARN = 0.80
 _PVE_PRESSURE_DANGER = 0.90
+_RECENT_RESTART_WINDOW = timedelta(hours=24)
+_DANGER_WAITING_REASONS = frozenset({"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull"})
 
 
 @runtime_checkable
@@ -440,28 +442,92 @@ def _alert_attention_items(active_alerts: list[dict[str, Any]]) -> list[Attentio
     return items
 
 
+def _parse_rfc3339(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _is_recent_termination(last_terminated_at: object, *, now: datetime) -> bool:
+    dt = _parse_rfc3339(last_terminated_at)
+    return dt is not None and (now - dt) <= _RECENT_RESTART_WINDOW
+
+
+def _classify_pod_attention(
+    pod: Mapping[str, Any],
+    *,
+    now: datetime,
+) -> tuple[Literal["warning", "danger"], str, int | None, str] | None:
+    phase = str(pod.get("phase") or "Unknown")
+    restarts = int(pod.get("restarts") or 0)
+    waiting_raw = pod.get("waiting_reason")
+    waiting_reason = str(waiting_raw).strip() if waiting_raw else ""
+    if phase in {"Failed", "Unknown"} or waiting_reason in _DANGER_WAITING_REASONS:
+        kind = "pod_restarts" if restarts > 0 else "pod_unhealthy"
+        count = restarts if restarts > 0 else None
+        detail = waiting_reason or phase
+        return "danger", kind, count, detail
+    if restarts > 0 and _is_recent_termination(pod.get("last_terminated_at"), now=now):
+        return "warning", "pod_restarts", restarts, f"{restarts} restarts"
+    return None
+
+
+def _select_attention_pods(
+    pod_maps: list[dict[str, Any]],
+    *,
+    now: datetime,
+) -> tuple[list[dict[str, Any]], int]:
+    recent_restarts_count = 0
+    candidates: list[tuple[int, int, str, str, dict[str, Any]]] = []
+    for pod in pod_maps:
+        if int(pod.get("restarts") or 0) > 0 and _is_recent_termination(
+            pod.get("last_terminated_at"),
+            now=now,
+        ):
+            recent_restarts_count += 1
+        classified = _classify_pod_attention(pod, now=now)
+        if classified is None:
+            continue
+        sev, _, _, _ = classified
+        candidates.append(
+            (
+                0 if sev == "danger" else 1,
+                -int(pod.get("restarts") or 0),
+                str(pod.get("namespace") or ""),
+                str(pod.get("name") or ""),
+                pod,
+            )
+        )
+    candidates.sort(key=lambda entry: entry[:4])
+    return [entry[4] for entry in candidates[:5]], recent_restarts_count
+
+
 def _pod_attention_items(restarting_pods: list[dict[str, Any]]) -> list[AttentionItem]:
+    now = datetime.now(UTC)
     items: list[AttentionItem] = []
     for pod in restarting_pods:
         ns = str(pod.get("namespace") or "default")
         name = str(pod.get("name") or "")
-        restarts = int(pod.get("restarts") or 0)
-        phase = str(pod.get("phase") or "Unknown")
-        if not name or restarts <= 0:
+        if not name:
             continue
-        severity: Literal["warning", "danger"] = (
-            "danger" if restarts >= 10 or phase in {"Failed", "CrashLoopBackOff"} else "warning"
-        )
+        classified = _classify_pod_attention(pod, now=now)
+        if classified is None:
+            continue
+        severity, kind, count, detail = classified
         target = f"{ns}/{name}"
         items.append(
             AttentionItem(
                 id=f"k8s-pod:{target}",
                 source="kubernetes",
                 severity=severity,
-                kind="pod_restarts",
+                kind=kind,
                 target=target,
-                count=restarts,
-                detail=f"{restarts} restarts ({phase})",
+                count=count,
+                detail=detail,
                 route="/p/kubernetes",
             )
         )
@@ -806,39 +872,47 @@ class InfraOverviewService:
         nodes_total = len(node_list)
         pods_running = int(counts.get("pods_running") or 0)
         pods_total = int(counts.get("pods_total") or 0)
+        pods_succeeded = int(counts.get("pods_succeeded") or 0)
+        pods_failed = int(counts.get("pods_failed") or 0)
+        pods_pending = int(counts.get("pods_pending") or 0)
+        pods_unhealthy = int(counts.get("pods_unhealthy") or 0)
         warning_events = int(counts.get("warning_events") or 0)
 
+        now = datetime.now(UTC)
         pod_maps = (
             [_to_mapping(p) for p in _to_list(pods_raw, wrapper_key="pods")]
             if pods_raw is not None
             else None
         )
-        all_restarting = [p for p in (pod_maps or []) if int(p.get("restarts") or 0) > 0]
-        restarting_pods_count = len(all_restarting)
-        top_restarting = sorted(
-            all_restarting,
-            key=lambda p: (
-                -int(p.get("restarts") or 0),
-                str(p.get("namespace") or ""),
-                str(p.get("name") or ""),
-            ),
-        )[:5]
+        top_attention_pods, recent_restarts_count = _select_attention_pods(
+            pod_maps or [],
+            now=now,
+        )
+
         node_details = _build_k8s_node_details(node_list, pod_maps, pods_running, pods_total)
         k8s_summary = KubernetesOverviewSummary(
             nodes_ready=nodes_ready,
             nodes_total=nodes_total,
             pods_running=pods_running,
             pods_total=pods_total,
+            pods_succeeded=pods_succeeded,
+            pods_failed=pods_failed,
+            pods_pending=pods_pending,
+            pods_unhealthy=pods_unhealthy,
             warning_events=warning_events,
-            restarting_pods=restarting_pods_count,
+            restarting_pods=recent_restarts_count,
         )
         metrics = {
             "nodes_ready": nodes_ready,
             "nodes_total": nodes_total,
             "pods_running": pods_running,
             "pods_total": pods_total,
+            "pods_succeeded": pods_succeeded,
+            "pods_failed": pods_failed,
+            "pods_pending": pods_pending,
+            "pods_unhealthy": pods_unhealthy,
             "warning_events": warning_events,
-            "restarting_pods": restarting_pods_count,
+            "restarting_pods": recent_restarts_count,
         }
         return _KubernetesResult(
             ProviderHealthSummary(
@@ -850,7 +924,7 @@ class InfraOverviewService:
             k8s_summary,
             _index_workloads(workloads_raw),
             node_details=node_details,
-            restarting_pods=top_restarting,
+            restarting_pods=top_attention_pods,
         )
 
     async def _collect_observability(self) -> _AlertsResult:

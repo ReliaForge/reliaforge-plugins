@@ -58,6 +58,22 @@ function connectorDotClass(health: BackendHealth): string {
   return health.healthy ? "bg-success" : "bg-danger"
 }
 
+const METRIC_LABELS_ZH: Record<string, string> = {
+  node_cpu: "节点 CPU",
+  node_memory: "节点内存",
+  pod_restarts: "Pod 重启 (1h)",
+  http_error_ratio: "HTTP 5xx 比率",
+  "Node CPU": "节点 CPU",
+  "Node Memory": "节点内存",
+  "Pod Restarts (1h)": "Pod 重启 (1h)",
+  "HTTP 5xx Ratio": "HTTP 5xx 比率",
+}
+
+function localizeMetricLabel(card: MetricCard, locale: "en" | "zh"): string {
+  if (locale !== "zh") return card.label
+  return METRIC_LABELS_ZH[card.id] ?? METRIC_LABELS_ZH[card.label] ?? card.label
+}
+
 function metricTileTone(tone: string): NonNullable<StatTileProps["tone"]> {
   if (tone === "danger" || tone === "critical") return "danger"
   if (tone === "warning") return "warning"
@@ -668,9 +684,16 @@ export function ObservabilityPage(_props: PluginPageProps) {
                 <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
               </a>
             ))}
-            <Button variant="secondary" size="small" disabled={statusLoading} onClick={() => void handleRefreshTab()}>
+            <Button
+              variant="secondary"
+              size="small"
+              aria-label={copy.refresh}
+              title={copy.refresh}
+              disabled={statusLoading}
+              onClick={() => void handleRefreshTab()}
+              className="h-8 w-8 p-0"
+            >
               <RefreshCw className={`h-3.5 w-3.5 ${statusLoading ? "animate-spin" : ""}`} aria-hidden="true" />
-              {copy.refresh}
             </Button>
           </div>
         }
@@ -863,24 +886,27 @@ export function ObservabilityPage(_props: PluginPageProps) {
           <StatePanel kind="empty" title={copy.metricsEmptyTitle} />
         ) : (
           <StatGrid data-testid="metrics-cards-grid">
-            {(metrics?.cards ?? []).map((card) => (
-              <StatTile
-                key={card.id}
-                label={card.label}
-                value={card.value}
-                tone={metricTileTone(card.tone)}
-                detail={formatSeriesRange(card, copy.seriesMin, copy.seriesMax)}
-                chart={
-                  <Sparkline
-                    values={card.series.map((p) => p.value)}
-                    color={metricSparklineColor(card.tone)}
-                    label={card.label}
-                    width={108}
-                    height={32}
-                  />
-                }
-              />
-            ))}
+            {(metrics?.cards ?? []).map((card) => {
+              const label = localizeMetricLabel(card, locale)
+              return (
+                <StatTile
+                  key={card.id}
+                  label={label}
+                  value={card.value}
+                  tone={metricTileTone(card.tone)}
+                  detail={formatSeriesRange(card, copy.seriesMin, copy.seriesMax)}
+                  chart={
+                    <Sparkline
+                      values={card.series.map((p) => p.value)}
+                      color={metricSparklineColor(card.tone)}
+                      label={label}
+                      width={108}
+                      height={32}
+                    />
+                  }
+                />
+              )
+            })}
           </StatGrid>
         )
       ) : null}

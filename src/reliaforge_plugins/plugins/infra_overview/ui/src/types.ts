@@ -54,6 +54,10 @@ export interface KubernetesSnapshot {
   nodes_total: number
   pods_running: number
   pods_total: number
+  pods_succeeded?: number
+  pods_failed?: number
+  pods_pending?: number
+  pods_unhealthy?: number
   warning_events: number
   restarting_pods?: number
 }

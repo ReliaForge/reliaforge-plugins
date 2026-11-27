@@ -30,7 +30,7 @@ describe("gitops_argocd plugin UI", () => {
     expect(await screen.findByTestId("empty-state")).toHaveTextContent("Argo CD not configured")
   })
 
-  it("renders 5-tile StatGrid, header meta summary, Sheet resource tree, and RowActions sync for OutOfSync apps", async () => {
+  it("renders header meta summary with deviation badge, Sheet resource tree, and RowActions sync for OutOfSync apps", async () => {
     const apiFetch = vi.fn(async (path: string, options?: { method?: string; body?: unknown }) => {
       if (path === "/plugins/gitops_argocd/applications") {
         return {
@@ -101,9 +101,11 @@ describe("gitops_argocd plugin UI", () => {
     render(<Page pluginId="gitops_argocd" />)
 
     expect(await screen.findByTestId("argocd-apps-table")).toHaveTextContent("monitoring")
-    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("0/1 synced")
-    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("1/1 healthy")
-    expect(screen.getAllByTestId("stat-tile")).toHaveLength(5)
+    const meta = screen.getByTestId("page-header-meta")
+    expect(meta).toHaveTextContent("0/1 synced")
+    expect(meta).toHaveTextContent("1/1 healthy")
+    expect(meta).toHaveTextContent("1 Out of Sync")
+    expect(screen.queryByTestId("argocd-stat-grid")).toBeNull()
 
     fireEvent.click(screen.getByRole("button", { name: "Resource Tree" }))
     expect(await screen.findByTestId("argocd-tree-drawer")).toHaveTextContent("prometheus")
@@ -215,8 +217,13 @@ describe("gitops_argocd plugin UI", () => {
     const Page = plugin.routes![0].element
     render(<Page pluginId="gitops_argocd" />)
 
-    expect(await screen.findByTestId("argocd-apps-table")).toHaveTextContent("ingress")
-    expect(screen.getByTestId("page-header-meta")).toHaveTextContent("只读")
+    const table = await screen.findByTestId("argocd-apps-table")
+    expect(table).toHaveTextContent("ingress")
+    const meta = screen.getByTestId("page-header-meta")
+    expect(meta).toHaveTextContent("只读")
+    expect(meta).toHaveTextContent("1 未同步")
+    expect(meta).toHaveTextContent("1 需关注")
+    expect(table.querySelector('[data-tone="warning"]')).toBeNull()
     expect(screen.queryByRole("button", { name: "同步" })).toBeNull()
 
     fireEvent.click(screen.getByRole("button", { name: "More actions" }))

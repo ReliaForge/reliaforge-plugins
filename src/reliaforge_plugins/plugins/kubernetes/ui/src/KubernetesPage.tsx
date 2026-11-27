@@ -356,10 +356,10 @@ export function KubernetesPage(_props: PluginPageProps) {
               pluginId="gitops_argocd"
               to=""
               onClick={(e) => e.stopPropagation()}
-              className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-line bg-panel-inset px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:border-accent/40 hover:text-accent"
+              className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-muted transition-colors hover:text-accent"
             >
               <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span>{row.gitops_app ? `${copy.gitopsManaged}: ${row.gitops_app}` : copy.gitopsManaged}</span>
+              <span>{row.gitops_app ?? copy.gitopsManaged}</span>
             </PluginLink>
           ) : (
             <span className="text-xs text-muted">—</span>
@@ -370,6 +370,7 @@ export function KubernetesPage(_props: PluginPageProps) {
         header: copy.colImages,
         accessor: (row) => row.images.join(" "),
         truncate: true,
+        minWidth: 160,
         width: 240,
         hideBelow: "xl",
         cell: (row) => (
@@ -761,8 +762,8 @@ export function KubernetesPage(_props: PluginPageProps) {
                 rel="noreferrer"
                 className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
               >
-                <ExternalLink className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
                 <span>{link.label}</span>
+                <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
               </a>
             ))}
             <Button
@@ -819,8 +820,18 @@ export function KubernetesPage(_props: PluginPageProps) {
         )}
         <StatTile
           label={copy.podsCount}
-          value={`${summary?.counts.pods_running ?? 0} / ${summary?.counts.pods_total ?? 0}`}
-          detail={singleNode ? `${summary?.counts.namespaces ?? 0} ${copy.namespacesCount}` : undefined}
+          value={
+            (summary?.counts.pods_succeeded ?? 0) > 0
+              ? `${summary?.counts.pods_running ?? 0} ${copy.podsRunningWord}`
+              : `${summary?.counts.pods_running ?? 0} / ${summary?.counts.pods_total ?? 0}`
+          }
+          detail={
+            (summary?.counts.pods_succeeded ?? 0) > 0
+              ? `${summary?.counts.pods_succeeded} ${copy.podsSucceededWord}${singleNode ? ` · ${summary?.counts.namespaces ?? 0} ${copy.namespacesCount}` : ""}`
+              : singleNode
+                ? `${summary?.counts.namespaces ?? 0} ${copy.namespacesCount}`
+                : undefined
+          }
         />
         <StatTile label={copy.deploymentsCount} value={summary?.counts.deployments ?? 0} />
         <StatTile
@@ -850,8 +861,8 @@ export function KubernetesPage(_props: PluginPageProps) {
         </StatGrid>
       ) : null}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
-        <div className="flex flex-wrap gap-1.5" role="tablist">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line">
+        <div className="flex flex-wrap gap-1" role="tablist">
           {(
             [
               { id: "workloads", label: copy.tabWorkloads, icon: Boxes },
@@ -866,10 +877,10 @@ export function KubernetesPage(_props: PluginPageProps) {
               role="tab"
               aria-selected={tab === id}
               onClick={() => setTab(id)}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+              className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
                 tab === id
-                  ? "bg-accent-soft text-accent"
-                  : "text-muted hover:bg-neutral-soft hover:text-ink"
+                  ? "border-accent text-ink"
+                  : "border-transparent text-muted hover:text-ink"
               }`}
             >
               <Icon className="h-3.5 w-3.5" aria-hidden="true" />
@@ -878,7 +889,7 @@ export function KubernetesPage(_props: PluginPageProps) {
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 pb-1.5 text-xs">
           <label className="inline-flex items-center gap-1.5">
             <span className="font-medium text-muted">{copy.namespaceFilter}</span>
             <select

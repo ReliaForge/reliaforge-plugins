@@ -827,8 +827,8 @@ export function ProxmoxPage(_props: PluginPageProps) {
                 rel="noreferrer"
                 className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
               >
-                <ExternalLink className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
                 <span>{copy.openConsole}</span>
+                <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
               </a>
             ) : null}
             <Button
@@ -944,32 +944,30 @@ export function ProxmoxPage(_props: PluginPageProps) {
         )}
       </section>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
-        <div className="flex flex-wrap gap-1.5" role="tablist">
-          {(
-            [
-              { id: "guests", label: copy.tabGuests, icon: Server },
-              { id: "tasks", label: copy.tabTasks, icon: ListChecks },
-              { id: "syslog", label: copy.tabSyslog, icon: ScrollText },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={tab === id}
-              onClick={() => setTab(id)}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                tab === id
-                  ? "bg-accent-soft text-accent"
-                  : "text-muted hover:bg-neutral-soft hover:text-ink"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
+      <div className="flex items-center gap-1 border-b border-line" role="tablist">
+        {(
+          [
+            { id: "guests", label: copy.tabGuests, icon: Server },
+            { id: "tasks", label: copy.tabTasks, icon: ListChecks },
+            { id: "syslog", label: copy.tabSyslog, icon: ScrollText },
+          ] as const
+        ).map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            onClick={() => setTab(id)}
+            className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              tab === id
+                ? "border-accent text-ink"
+                : "border-transparent text-muted hover:text-ink"
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        ))}
       </div>
 
       {tab === "guests" ? (
@@ -1055,10 +1053,10 @@ export function ProxmoxPage(_props: PluginPageProps) {
                   href={guestSheet.guest.console_url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex h-8 items-center gap-1 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs font-medium text-ink transition-colors hover:bg-neutral-soft"
                 >
-                  <ExternalLink className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
                   <span>{copy.openNoVnc}</span>
+                  <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
                 </a>
               ) : null}
             </div>
@@ -1067,17 +1065,17 @@ export function ProxmoxPage(_props: PluginPageProps) {
       >
         {guestSheet ? (
           <div data-rf-plugin="proxmox" className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5">
-              <div className="flex items-center gap-1.5" role="tablist">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line">
+              <div className="flex items-center gap-1" role="tablist">
                 <button
                   type="button"
                   role="tab"
                   aria-selected={guestSheet.tab === "overview"}
                   onClick={() => setGuestSheet((prev) => (prev ? { ...prev, tab: "overview" } : prev))}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
                     guestSheet.tab === "overview"
-                      ? "bg-accent-soft text-accent"
-                      : "text-muted hover:bg-neutral-soft hover:text-ink"
+                      ? "border-accent text-ink"
+                      : "border-transparent text-muted hover:text-ink"
                   }`}
                 >
                   <Activity className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1089,10 +1087,10 @@ export function ProxmoxPage(_props: PluginPageProps) {
                     role="tab"
                     aria-selected={guestSheet.tab === "terminal"}
                     onClick={() => setGuestSheet((prev) => (prev ? { ...prev, tab: "terminal" } : prev))}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
                       guestSheet.tab === "terminal"
-                        ? "bg-accent-soft text-accent"
-                        : "text-muted hover:bg-neutral-soft hover:text-ink"
+                        ? "border-accent text-ink"
+                        : "border-transparent text-muted hover:text-ink"
                     }`}
                   >
                     <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1102,14 +1100,16 @@ export function ProxmoxPage(_props: PluginPageProps) {
               </div>
 
               {guestSheet.tab === "overview" ? (
-                <TimeframePills
-                  value={timeframe}
-                  onChange={(nextTf) => {
-                    setTimeframe(nextTf)
-                    void loadGuestRrd(guestSheet.guest, nextTf)
-                  }}
-                  copy={copy}
-                />
+                <div className="pb-1.5">
+                  <TimeframePills
+                    value={timeframe}
+                    onChange={(nextTf) => {
+                      setTimeframe(nextTf)
+                      void loadGuestRrd(guestSheet.guest, nextTf)
+                    }}
+                    copy={copy}
+                  />
+                </div>
               ) : null}
             </div>
 
@@ -1151,6 +1151,8 @@ export function ProxmoxPage(_props: PluginPageProps) {
                 <TerminalPane
                   title={`${selectedNode} · CT ${guestSheet.guest.vmid}`}
                   connection={terminalConnection}
+                  className="h-[calc(100vh-11.5rem)] min-h-[480px]"
+                  minHeight={420}
                 />
               </div>
             )}

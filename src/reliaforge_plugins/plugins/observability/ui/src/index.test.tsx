@@ -64,6 +64,27 @@ describe("observability plugin UI", () => {
           ],
         }
       }
+      if (path === "/plugins/observability/metrics/summary") {
+        return {
+          configured: true,
+          cards: [
+            {
+              id: "node_cpu",
+              label: "Node CPU",
+              value: "6.2%",
+              tone: "healthy",
+              series: [{ time: 1732700000, value: 6.2 }],
+            },
+            {
+              id: "node_memory",
+              label: "Node Memory",
+              value: "48.0%",
+              tone: "healthy",
+              series: [{ time: 1732700000, value: 48.0 }],
+            },
+          ],
+        }
+      }
       if (path === "/plugins/observability/alerts") {
         return {
           configured: true,
@@ -181,10 +202,31 @@ describe("observability plugin UI", () => {
     const apiFetch = vi.fn(async (path: string, options?: { method?: string }) => {
       if (path === "/plugins/observability/status") {
         return {
-          prometheus: { configured: false, healthy: false },
+          prometheus: { configured: true, healthy: true },
           loki: { configured: false, healthy: false },
           alertmanager: { configured: true, healthy: true },
           links: [],
+        }
+      }
+      if (path === "/plugins/observability/metrics/summary") {
+        return {
+          configured: true,
+          cards: [
+            {
+              id: "node_cpu",
+              label: "Node CPU",
+              value: "6.2%",
+              tone: "healthy",
+              series: [{ time: 1732700000, value: 6.2 }],
+            },
+            {
+              id: "node_memory",
+              label: "Node Memory",
+              value: "48.0%",
+              tone: "healthy",
+              series: [{ time: 1732700000, value: 48.0 }],
+            },
+          ],
         }
       }
       if (path === "/plugins/observability/alerts") {
@@ -258,6 +300,11 @@ describe("observability plugin UI", () => {
     render(<Page pluginId="observability" />)
 
     expect(await screen.findByTestId("empty-state")).toHaveTextContent("Loki 未配置")
+
+    fireEvent.click(screen.getByRole("tab", { name: "指标" }))
+    const metricsGrid = await screen.findByTestId("metrics-cards-grid")
+    expect(metricsGrid).toHaveTextContent("节点 CPU")
+    expect(metricsGrid).toHaveTextContent("节点内存")
 
     fireEvent.click(screen.getByRole("tab", { name: "告警" }))
     expect(await screen.findByTestId("silences-table")).toHaveTextContent("alertname=HighMem")

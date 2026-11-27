@@ -5,8 +5,6 @@ import {
   PageHeader,
   RelativeTime,
   Sheet,
-  StatGrid,
-  StatTile,
   StatePanel,
   Status,
   apiFetch,
@@ -16,9 +14,9 @@ import {
   type PluginPageProps,
   type StatusTone,
 } from "@reliaforge/plugin-sdk"
-import { AlertTriangle, CheckCircle2, RefreshCw, RotateCcw, ShieldAlert } from "lucide-react"
+import { AlertTriangle, RefreshCw, RotateCcw } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { getAuditCopy } from "./i18n"
+import { formatAuditSummary, getAuditCopy } from "./i18n"
 import type {
   AuditEntriesResponse,
   AuditEntry,
@@ -165,13 +163,16 @@ export function AuditPage(_props: PluginPageProps) {
         header: copy.colAction,
         minWidth: "14rem",
         truncate: true,
-        accessor: (row) => `${row.action_id} ${row.summary}`,
-        cell: (row) => (
-          <div className="min-w-0 truncate">
-            <span className="font-mono text-xs font-medium text-ink">{row.action_id}</span>
-            {row.summary ? <span className="ml-2 text-xs text-muted">{row.summary}</span> : null}
-          </div>
-        ),
+        accessor: (row) => `${row.action_id} ${formatAuditSummary(row.summary, locale)} ${row.summary}`,
+        cell: (row) => {
+          const text = formatAuditSummary(row.summary, locale)
+          return (
+            <div className="min-w-0 truncate">
+              <span className="font-mono text-xs font-medium text-ink">{row.action_id}</span>
+              {text ? <span className="ml-2 text-xs text-muted">{text}</span> : null}
+            </div>
+          )
+        },
       },
       {
         id: "target",
@@ -326,13 +327,24 @@ export function AuditPage(_props: PluginPageProps) {
               <span className={attentionCount > 0 ? "font-medium text-danger-ink" : "text-muted"}>
                 {copy.metaFailed.replace("{count}", String(attentionCount))}
               </span>
+              <span className="text-muted/50" aria-hidden="true">·</span>
+              <span className="text-muted">
+                {copy.metaTotal.replace("{count}", String(summary.total_entries))}
+              </span>
             </div>
           ) : undefined
         }
         actions={
-          <Button variant="secondary" size="small" disabled={loading} onClick={() => void loadAudit()}>
+          <Button
+            variant="secondary"
+            size="small"
+            aria-label={copy.refresh}
+            title={copy.refresh}
+            disabled={loading}
+            onClick={() => void loadAudit()}
+            className="h-8 w-8 p-0"
+          >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            {copy.refresh}
           </Button>
         }
       />
@@ -356,24 +368,6 @@ export function AuditPage(_props: PluginPageProps) {
           {error}
         </div>
       ) : null}
-
-      <StatGrid data-testid="audit-summary-bar">
-        <StatTile label={copy.totalEntries} value={summary?.total_entries ?? 0} />
-        <StatTile label={copy.last24hTotal} value={summary?.last_24h.total ?? 0} />
-        <StatTile
-          label={copy.last24hSucceeded}
-          value={summary?.last_24h.succeeded ?? 0}
-          tone={(summary?.last_24h.succeeded ?? 0) > 0 ? "success" : "default"}
-          icon={<CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden="true" />}
-        />
-        <StatTile
-          label={copy.last24hAttention}
-          value={attentionCount}
-          detail={`${summary?.last_24h.failed ?? 0} / ${summary?.last_24h.blocked ?? 0}`}
-          tone={attentionCount > 0 ? "danger" : "default"}
-          icon={<ShieldAlert className={`h-3.5 w-3.5 ${attentionCount > 0 ? "text-danger" : "text-muted"}`} aria-hidden="true" />}
-        />
-      </StatGrid>
 
       <DataTable
         columns={columns}
@@ -462,7 +456,7 @@ export function AuditPage(_props: PluginPageProps) {
             </div>
             <div>
               <p className="text-xs font-medium text-muted">{copy.detailSummary}</p>
-              <p className="mt-1 text-sm text-ink">{selectedEntry.summary}</p>
+              <p className="mt-1 text-sm text-ink">{formatAuditSummary(selectedEntry.summary, locale)}</p>
             </div>
             <div>
               <p className="text-xs font-medium text-muted">{copy.detailMetadata}</p>

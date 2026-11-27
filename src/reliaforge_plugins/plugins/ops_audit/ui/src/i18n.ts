@@ -11,6 +11,7 @@ export const auditCopy = {
     memoryWarningBody: "ops_audit is running in-memory (audit_not_persistent); records reset on restart.",
     meta24hActions: "24h {count} actions",
     metaFailed: "{count} failed",
+    metaTotal: "{count} total",
     totalEntries: "Total Entries",
     last24hTotal: "24h Actions",
     last24hSucceeded: "24h Succeeded",
@@ -57,6 +58,7 @@ export const auditCopy = {
     memoryWarningBody: "ops_audit 当前以内存模式运行（audit_not_persistent），重启后记录将清空。",
     meta24hActions: "24h {count} 次操作",
     metaFailed: "{count} 失败",
+    metaTotal: "共 {count} 条",
     totalEntries: "累计记录",
     last24hTotal: "24h 操作",
     last24hSucceeded: "24h 成功",
@@ -97,4 +99,37 @@ export const auditCopy = {
 
 export function getAuditCopy(locale: SdkLocale) {
   return auditCopy[locale]
+}
+
+const ZH_AUDIT_SUMMARY_RULES: Array<[RegExp, (...groups: string[]) => string]> = [
+  [/^Opened LXC terminal session on (.+)$/, (target) => `打开 LXC 终端 · ${target}`],
+  [/^Closed LXC terminal session on (.+)$/, (target) => `关闭 LXC 终端 · ${target}`],
+  [/^Opened pod exec session on (.+)$/, (target) => `打开 Pod 终端 · ${target}`],
+  [/^Closed pod exec session on (.+)$/, (target) => `关闭 Pod 终端 · ${target}`],
+  [/^Starting (\S+) on (.+)$/, (action, target) => `开始执行 ${action} · ${target}`],
+  [/^Executed (\S+) on (.+)$/, (action, target) => `已执行 ${action} · ${target}`],
+  [/^Argo CD sync submitted asynchronously for (.+)$/, (app) => `已提交 Argo CD 同步 · ${app}`],
+  [/^Argo CD (\S+) completed for (.+)$/, (action, app) => `Argo CD ${action} 已完成 · ${app}`],
+  [/^Argo CD (\S+) failed due to upstream error$/, (action) => `Argo CD ${action} 上游请求失败`],
+  [/^Argo CD rejected (\S+) with HTTP (\d+)$/, (action, code) => `Argo CD 拒绝 ${action} (HTTP ${code})`],
+  [/^Silence created by (.+)$/, (actor) => `创建静默规则 · ${actor}`],
+  [/^Silence (\S+) expired$/, (id) => `已结束静默规则 · ${id}`],
+  [/^Alertmanager request failed.*$/, () => "Alertmanager 请求失败"],
+  [/^Alertmanager returned HTTP (\d+)$/, (code) => `Alertmanager 返回 HTTP ${code}`],
+  [/^Plugin (\S+) (\S+) (\S+) \(state=([^)]+)\)$/, (plugin, action, outcome) => `插件 ${plugin} ${action} (${outcome})`],
+  [/^Namespace (\S+) is not in allowed_action_namespaces$/, (ns) => `命名空间 ${ns} 不在允许的操作白名单中`],
+  [/^VMID (\S+) is not in allowed_action_vmids$/, (vmid) => `VMID ${vmid} 不在允许的操作白名单中`],
+  [/^LXC terminal is disabled or VMID not allowed$/, () => "LXC 终端已禁用或 VMID 未授权"],
+  [/^Pod exec is disabled or namespace is not allowed$/, () => "Pod 终端已禁用或命名空间未授权"],
+]
+
+export function formatAuditSummary(summary: string, locale: SdkLocale): string {
+  if (locale !== "zh" || !summary) return summary
+  for (const [pattern, formatter] of ZH_AUDIT_SUMMARY_RULES) {
+    const match = pattern.exec(summary)
+    if (match) {
+      return formatter(...match.slice(1))
+    }
+  }
+  return summary
 }

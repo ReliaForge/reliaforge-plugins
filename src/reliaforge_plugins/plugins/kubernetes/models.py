@@ -66,6 +66,10 @@ class KubeSummaryCounts(BaseModel):
     namespaces: int
     pods_running: int
     pods_total: int
+    pods_succeeded: int = 0
+    pods_failed: int = 0
+    pods_pending: int = 0
+    pods_unhealthy: int = 0
     deployments: int
     warning_events: int
 
@@ -138,6 +142,8 @@ class KubePodItem(BaseModel):
     phase: str
     ready: str
     restarts: int
+    last_terminated_at: str | None = None
+    waiting_reason: str | None = None
     node_name: str | None
     pod_ip: str | None
     containers: list[str]

@@ -106,6 +106,10 @@ class KubernetesOverviewSummary(BaseModel):
     nodes_total: int = 0
     pods_running: int = 0
     pods_total: int = 0
+    pods_succeeded: int = 0
+    pods_failed: int = 0
+    pods_pending: int = 0
+    pods_unhealthy: int = 0
     warning_events: int = 0
     restarting_pods: int = 0
 

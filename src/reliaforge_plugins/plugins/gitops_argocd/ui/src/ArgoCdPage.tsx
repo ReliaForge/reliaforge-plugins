@@ -6,8 +6,6 @@ import {
   PageHeader,
   RowActions,
   Sheet,
-  StatGrid,
-  StatTile,
   StatePanel,
   Status,
   apiFetch,
@@ -253,9 +251,9 @@ export function ArgoCdPage(_props: PluginPageProps) {
         hideBelow: "xl",
         accessor: (row) => `${row.self_heal}-${row.prune}`,
         cell: (row) => (
-          <div className="inline-flex items-center gap-1 whitespace-nowrap">
-            {row.self_heal ? <Badge tone="success">{copy.selfHeal}</Badge> : null}
-            {row.prune ? <Badge tone="warning">{copy.prune}</Badge> : null}
+          <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            {row.self_heal ? <span className="text-xs text-muted">{copy.selfHeal}</span> : null}
+            {row.prune ? <Badge tone="neutral">{copy.prune}</Badge> : null}
             {!row.self_heal && !row.prune ? <span className="text-xs text-muted">—</span> : null}
           </div>
         ),
@@ -443,6 +441,16 @@ export function ArgoCdPage(_props: PluginPageProps) {
             <span className={attentionCount > 0 ? "font-medium text-danger-ink" : "text-muted"}>
               {healthyCount}/{apps.length} {copy.metaHealthy}
             </span>
+            {outOfSyncCount > 0 ? (
+              <Badge tone="warning" className="tabular-nums">
+                {outOfSyncCount} {copy.outOfSyncApps}
+              </Badge>
+            ) : null}
+            {attentionCount > 0 ? (
+              <Badge tone="danger" className="tabular-nums">
+                {attentionCount} {copy.degradedApps}
+              </Badge>
+            ) : null}
             {data?.read_only ? <Badge tone="warning">{copy.readOnlyBadge}</Badge> : null}
           </div>
         }
@@ -459,9 +467,16 @@ export function ArgoCdPage(_props: PluginPageProps) {
                 <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
               </a>
             ) : null}
-            <Button variant="secondary" size="small" disabled={loading} onClick={() => void loadApplications()}>
+            <Button
+              variant="secondary"
+              size="small"
+              aria-label={copy.refreshList}
+              title={copy.refreshList}
+              disabled={loading}
+              onClick={() => void loadApplications()}
+              className="h-8 w-8 p-0"
+            >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-              {copy.refreshList}
             </Button>
           </div>
         }
@@ -485,14 +500,6 @@ export function ArgoCdPage(_props: PluginPageProps) {
           {error}
         </div>
       ) : null}
-
-      <StatGrid data-testid="argocd-stat-grid">
-        <StatTile label={copy.totalApps} value={apps.length} />
-        <StatTile label={copy.syncedApps} value={syncedCount} tone={syncedCount === apps.length && apps.length > 0 ? "success" : "default"} />
-        <StatTile label={copy.outOfSyncApps} value={outOfSyncCount} tone={outOfSyncCount > 0 ? "warning" : "default"} />
-        <StatTile label={copy.healthyApps} value={healthyCount} tone={healthyCount === apps.length && apps.length > 0 ? "success" : "default"} />
-        <StatTile label={copy.degradedApps} value={attentionCount} tone={attentionCount > 0 ? "danger" : "default"} />
-      </StatGrid>
 
       <DataTable
         columns={columns}
