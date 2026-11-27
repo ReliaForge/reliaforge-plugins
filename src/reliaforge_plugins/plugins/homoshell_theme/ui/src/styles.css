@@ -1,0 +1,42 @@
+[data-console-theme="homoshell-pc98"] {
+  color-scheme: dark;
+  font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+[data-console-theme="homoshell-pc98"] body {
+  background-color: rgb(var(--canvas));
+  background-image:
+    linear-gradient(rgb(0 230 168 / 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(0 230 168 / 0.025) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+[data-console-theme="homoshell-pc98"] .brand-mark {
+  filter: brightness(0) invert(1);
+}
+
+[data-console-theme="homoshell-pc98"] aside,
+[data-console-theme="homoshell-pc98"] header,
+[data-console-theme="homoshell-pc98"] main section,
+[data-console-theme="homoshell-pc98"] [role="dialog"] {
+  border-radius: 2px;
+}
+
+[data-console-theme="homoshell-pc98"] button,
+[data-console-theme="homoshell-pc98"] input,
+[data-console-theme="homoshell-pc98"] select,
+[data-console-theme="homoshell-pc98"] a {
+  border-radius: 2px;
+}
+
+[data-console-theme="homoshell-pc98"] h1,
+[data-console-theme="homoshell-pc98"] h2,
+[data-console-theme="homoshell-pc98"] h3 {
+  letter-spacing: 0.01em;
+}
+
+[data-console-theme="homoshell-pc98"] table,
+[data-console-theme="homoshell-pc98"] td,
+[data-console-theme="homoshell-pc98"] th {
+  font-variant-numeric: tabular-nums;
+}

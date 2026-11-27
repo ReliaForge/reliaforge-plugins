@@ -1,0 +1,11 @@
+{
+  "name": "@reliaforge/plugin-gitops-argocd-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "test": "vitest run"
+  }
+}
