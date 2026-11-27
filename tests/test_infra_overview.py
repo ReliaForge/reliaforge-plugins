@@ -258,6 +258,8 @@ def test_infra_overview_with_zero_optional_providers(monkeypatch: pytest.MonkeyP
             "gitops_argocd": "unavailable",
             "ops_audit": "unavailable",
         }
+        assert all(p["metrics"] == {} for p in body["providers"])
+        assert body["attention_items"] == []
         assert body["topology"] == []
         assert body["kubernetes"] == {
             "nodes_ready": 0,
@@ -265,11 +267,19 @@ def test_infra_overview_with_zero_optional_providers(monkeypatch: pytest.MonkeyP
             "pods_running": 0,
             "pods_total": 0,
             "warning_events": 0,
+            "restarting_pods": 0,
         }
-        assert body["alerts"] == {"firing": 0, "silenced": 0}
-        assert body["argocd"] == {"total": 0, "synced": 0, "healthy": 0}
+        assert body["alerts"] == {"firing": 0, "silenced": 0, "meta": 0}
+        assert body["argocd"] == {
+            "total": 0,
+            "synced": 0,
+            "healthy": 0,
+            "out_of_sync": 0,
+            "degraded": 0,
+        }
         assert body["recent_audit"] == []
         assert body["catalog"][0]["status"] == "unknown"
+        assert body["catalog"][0]["proxmox_vmid"] is None
         assert body["platform_links"] == [
             {"label": "Grafana", "href": "https://grafana.example.com"}
         ]
@@ -390,14 +400,27 @@ def test_infra_overview_with_all_providers_and_optional_stop(
                             "kind": "qemu",
                             "name": "cluster-01",
                             "status": "running",
+                            "cpu_ratio": None,
+                            "mem_ratio": None,
                             "k8s_node": "node-01",
+                            "k8s_node_detail": {
+                                "name": "node-01",
+                                "ready": True,
+                                "pods_running": 40,
+                                "pods_total": 42,
+                                "cpu_ratio": None,
+                                "mem_ratio": None,
+                            },
                         },
                         {
                             "vmid": 103,
                             "kind": "lxc",
                             "name": "dns-01",
                             "status": "running",
+                            "cpu_ratio": None,
+                            "mem_ratio": None,
                             "k8s_node": None,
+                            "k8s_node_detail": None,
                         },
                     ],
                 }
@@ -408,13 +431,45 @@ def test_infra_overview_with_all_providers_and_optional_stop(
                 "pods_running": 40,
                 "pods_total": 42,
                 "warning_events": 2,
+                "restarting_pods": 0,
             }
-            assert body["alerts"] == {"firing": 1, "silenced": 2}
-            assert body["argocd"] == {"total": 2, "synced": 1, "healthy": 1}
+            assert body["alerts"] == {"firing": 1, "silenced": 2, "meta": 0}
+            assert body["argocd"] == {
+                "total": 2,
+                "synced": 1,
+                "healthy": 1,
+                "out_of_sync": 1,
+                "degraded": 1,
+            }
+            providers_by_id = {p["id"]: p for p in body["providers"]}
+            assert providers_by_id["proxmox"]["metrics"] == {
+                "nodes": 1,
+                "guests": 2,
+                "vms_running": 1,
+                "vms_total": 1,
+                "lxcs_running": 1,
+                "lxcs_total": 1,
+            }
+            assert providers_by_id["gitops_argocd"]["metrics"] == {
+                "synced": 1,
+                "healthy": 1,
+                "total": 2,
+                "out_of_sync": 1,
+                "degraded": 1,
+            }
+            assert providers_by_id["observability"]["metrics"] == {
+                "firing": 1,
+                "silenced": 2,
+                "meta": 0,
+            }
             assert len(body["recent_audit"]) == 1
             assert body["recent_audit"][0]["action_id"] == "rollout_restart"
             assert body["catalog"][0]["status"] == "healthy"
             assert body["catalog"][0]["summary"] == "2/2 Ready"
+            assert {item["id"] for item in body["attention_items"]} == {
+                "alert:fp-1",
+                "argocd-app:finance",
+            }
 
             assert client.post("/api/v1/plugins/proxmox/stop").status_code == 200
             degraded = client.get("/api/v1/plugins/infra_overview/snapshot").json()
@@ -569,3 +624,361 @@ async def test_infra_overview_handles_unconfigured_degraded_and_interface_errors
     assert providers["gitops_argocd"].summary == "Not configured"
     assert [entry.status for entry in snapshot.recent_audit] == ["blocked", "failed"]
     await plugin.stop()
+
+
+def _cockpit_pve_handler(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    pve_routes: dict[str, Any] = {
+        "/api2/json/nodes": [
+            {
+                "node": "pve",
+                "status": "online",
+                "cpu": 0.24,
+                "maxcpu": 16,
+                "mem": 85_000_000_000,
+                "maxmem": 100_000_000_000,
+                "uptime": 86400,
+            }
+        ],
+        "/api2/json/nodes/pve/version": {"version": "9.1.1"},
+        "/api2/json/cluster/resources": [
+            {
+                "vmid": 101,
+                "type": "qemu",
+                "name": "fnos-nas",
+                "node": "pve",
+                "status": "running",
+                "cpu": 0.1,
+                "mem": 2_000_000_000,
+                "maxmem": 8_000_000_000,
+            },
+            {
+                "vmid": 102,
+                "type": "qemu",
+                "name": "homelab-k3s",
+                "node": "pve",
+                "status": "running",
+                "cpu": 0.25,
+                "mem": 12_000_000_000,
+                "maxmem": 24_000_000_000,
+            },
+            {
+                "vmid": 104,
+                "type": "qemu",
+                "name": "backup-node",
+                "node": "pve",
+                "status": "stopped",
+                "cpu": 0.0,
+                "mem": 0,
+                "maxmem": 4_000_000_000,
+            },
+            {
+                "vmid": 106,
+                "type": "lxc",
+                "name": "xbloom-studio",
+                "node": "pve",
+                "status": "running",
+                "cpu": 0.05,
+                "mem": 512_000_000,
+                "maxmem": 2_048_000_000,
+            },
+        ],
+        "/api2/json/nodes/pve/storage": [
+            {
+                "storage": "local-lvm",
+                "type": "lvmthin",
+                "active": 1,
+                "used": 920_000_000_000,
+                "total": 1_000_000_000_000,
+                "avail": 80_000_000_000,
+            },
+            {
+                "storage": "archive",
+                "type": "dir",
+                "active": 1,
+                "used": 300_000_000_000,
+                "total": 1_000_000_000_000,
+                "avail": 700_000_000_000,
+            },
+        ],
+    }
+    if path in pve_routes:
+        return httpx.Response(200, json={"data": pve_routes[path]})
+    return httpx.Response(404, json={"data": None})
+
+
+def _cockpit_k8s_handler(request: httpx.Request) -> httpx.Response:
+    k8s_pods = [
+        {
+            "metadata": {"name": f"pod-{idx}", "namespace": "default"},
+            "spec": {"nodeName": "homelab-k3s-01", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running" if idx != 0 else "CrashLoopBackOff",
+                "containerStatuses": [{"ready": idx != 0, "restartCount": restarts}],
+            },
+        }
+        for idx, restarts in enumerate([25, 8, 5, 3, 2, 1, 0])
+    ]
+    k8s_routes: dict[str, Any] = {
+        "/api/v1/nodes": {
+            "items": [
+                {
+                    "metadata": {"name": "homelab-k3s-01"},
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "capacity": {"cpu": "8", "memory": "16Gi"},
+                    },
+                }
+            ]
+        },
+        "/apis/metrics.k8s.io/v1beta1/nodes": {
+            "items": [
+                {
+                    "metadata": {"name": "homelab-k3s-01"},
+                    "usage": {"cpu": "2", "memory": "8Gi"},
+                }
+            ]
+        },
+        "/api/v1/namespaces": {"items": [{"metadata": {"name": "default"}}]},
+        "/api/v1/pods": {"items": k8s_pods},
+        "/apis/apps/v1/deployments": {
+            "items": [
+                {
+                    "metadata": {"name": "web", "namespace": "default"},
+                    "spec": {"replicas": 2},
+                    "status": {"readyReplicas": 2, "updatedReplicas": 2},
+                }
+            ]
+        },
+        "/apis/apps/v1/statefulsets": {"items": []},
+        "/apis/apps/v1/daemonsets": {"items": []},
+        "/apis/batch/v1/cronjobs": {"items": []},
+        "/apis/batch/v1/jobs": {"items": []},
+        "/api/v1/events": {"items": []},
+    }
+    payload = k8s_routes.get(request.url.path)
+    if payload is not None:
+        return httpx.Response(200, json=payload)
+    return httpx.Response(404)
+
+
+async def _cockpit_upstream_handler(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "alertmanager.example.com":
+        if request.url.path == "/-/ready":
+            return httpx.Response(200, text="ready")
+        if request.url.path == "/api/v2/alerts":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "fingerprint": "fp-real",
+                        "labels": {
+                            "alertname": "NodeDiskFull",
+                            "severity": "critical",
+                            "namespace": "infra",
+                        },
+                        "annotations": {"summary": "Root volume > 90%"},
+                        "status": {"state": "active"},
+                    },
+                    {
+                        "fingerprint": "fp-watchdog",
+                        "labels": {"alertname": "Watchdog", "severity": "none"},
+                        "annotations": {"summary": "Always firing"},
+                        "status": {"state": "active"},
+                    },
+                    {
+                        "fingerprint": "fp-inhibitor",
+                        "labels": {"alertname": "InfoInhibitor", "severity": "none"},
+                        "annotations": {"summary": "Inhibitor"},
+                        "status": {"state": "active"},
+                    },
+                ],
+            )
+        if request.url.path == "/api/v2/silences":
+            return httpx.Response(200, json=[])
+    if request.url.host == "argo.example.com":
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "metadata": {"name": "core-dns"},
+                        "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}},
+                    },
+                    {
+                        "metadata": {"name": "media-stack"},
+                        "status": {
+                            "sync": {"status": "OutOfSync"},
+                            "health": {"status": "Degraded"},
+                            "resources": [
+                                {"kind": "Deployment", "status": "OutOfSync"},
+                                {"kind": "Service", "status": "OutOfSync"},
+                            ],
+                        },
+                    },
+                ]
+            },
+        )
+    return httpx.Response(404)
+
+
+def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sa_dir = tmp_path / "k8s-sa"
+    sa_dir.mkdir()
+    (sa_dir / "token").write_text("example-sa-token", encoding="utf-8")
+
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_DB_PATH", "")
+    monkeypatch.setenv("RELIAFORGE_PROXMOX_API_URL", "https://pve.example.com:8006")
+    monkeypatch.setenv("RELIAFORGE_PROXMOX_TOKEN_ID", "auditor@pve!reliaforge")
+    monkeypatch.setenv("RELIAFORGE_PROXMOX_TOKEN_SECRET", "example-token-placeholder")
+    monkeypatch.setenv("RELIAFORGE_KUBERNETES_API_URL", "https://k8s.example.com:6443")
+    monkeypatch.setenv("RELIAFORGE_KUBERNETES_SERVICE_ACCOUNT_DIR", str(sa_dir))
+    monkeypatch.setenv(
+        "RELIAFORGE_OBSERVABILITY_ALERTMANAGER_URL",
+        "https://alertmanager.example.com",
+    )
+    monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_ARGOCD_URL", "https://argo.example.com")
+    monkeypatch.setenv("RELIAFORGE_GITOPS_ARGOCD_API_TOKEN", "example-token-placeholder")
+    monkeypatch.setenv(
+        "RELIAFORGE_INFRA_OVERVIEW_NODE_VM_MAPPING_JSON",
+        '{"homelab-k3s-01": 102}',
+    )
+    monkeypatch.setenv(
+        "RELIAFORGE_INFRA_OVERVIEW_CATALOG_JSON",
+        json.dumps(
+            [
+                {
+                    "id": "fnos-nas",
+                    "name": "FNOS NAS",
+                    "category": "Storage",
+                    "proxmox_vmid": 101,
+                    "links": [{"label": "Open", "href": "https://nas.example.com"}],
+                },
+                {
+                    "id": "xbloom-studio",
+                    "name": "xBloom Studio",
+                    "category": "Apps",
+                    "proxmox_vmid": 106,
+                },
+                {
+                    "id": "backup-vm",
+                    "name": "Backup VM",
+                    "category": "Infra",
+                    "proxmox_vmid": 104,
+                },
+                {
+                    "id": "missing-vm",
+                    "name": "Missing VM",
+                    "category": "Infra",
+                    "proxmox_vmid": 999,
+                },
+                {
+                    "id": "web-app",
+                    "name": "Web App",
+                    "category": "Apps",
+                    "workload_ref": "Deployment/default/web",
+                },
+            ]
+        ),
+    )
+
+    def _factory(base_url: str, **kwargs: Any) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            headers=dict(kwargs.get("headers") or {}),
+            transport=httpx.MockTransport(_cockpit_upstream_handler),
+        )
+
+    settings = AppSettings(
+        environment="test",
+        host="127.0.0.1",
+        auth_mode="development",
+        plugin_paths=str(PLUGINS_ROOT),
+        plugin_entry_points=False,
+        disabled_plugins=["demo", "runbook"],
+    )
+    app = create_app(settings)
+    pve_plugin: Any = app.state.plugin_manager._records["proxmox"].instance
+    k8s_plugin: Any = app.state.plugin_manager._records["kubernetes"].instance
+    pve_plugin.http_transport = httpx.MockTransport(_cockpit_pve_handler)
+    k8s_plugin.http_transport = httpx.MockTransport(_cockpit_k8s_handler)
+
+    with patch.object(shared_http, "build_async_client", side_effect=_factory):
+        with TestClient(app) as client:
+            assert client.post("/api/v1/plugins/ops_audit/restart").status_code == 200
+            snap_res = client.get("/api/v1/plugins/infra_overview/snapshot")
+            assert snap_res.status_code == 200
+            snap = snap_res.json()
+
+            providers = {p["id"]: p for p in snap["providers"]}
+            assert providers["proxmox"]["metrics"] == {
+                "nodes": 1,
+                "guests": 4,
+                "vms_running": 2,
+                "vms_total": 3,
+                "lxcs_running": 1,
+                "lxcs_total": 1,
+            }
+            assert providers["kubernetes"]["metrics"] == {
+                "nodes_ready": 1,
+                "nodes_total": 1,
+                "pods_running": 6,
+                "pods_total": 7,
+                "warning_events": 0,
+                "restarting_pods": 6,
+            }
+            assert providers["observability"]["metrics"] == {
+                "firing": 1,
+                "silenced": 0,
+                "meta": 2,
+            }
+            assert providers["gitops_argocd"]["metrics"] == {
+                "synced": 1,
+                "healthy": 1,
+                "total": 2,
+                "out_of_sync": 1,
+                "degraded": 1,
+            }
+            assert providers["ops_audit"]["metrics"]["entries_24h"] >= 1
+            assert providers["ops_audit"]["metrics"]["failed_24h"] == 0
+
+            catalog = {item["id"]: item for item in snap["catalog"]}
+            assert catalog["fnos-nas"]["status"] == "healthy"
+            assert catalog["fnos-nas"]["summary"] == "QEMU 101 · running"
+            assert catalog["xbloom-studio"]["status"] == "healthy"
+            assert catalog["xbloom-studio"]["summary"] == "LXC 106 · running"
+            assert catalog["backup-vm"]["status"] == "stopped"
+            assert catalog["backup-vm"]["summary"] == "QEMU 104 · stopped"
+            assert catalog["missing-vm"]["status"] == "unknown"
+            assert catalog["web-app"]["status"] == "healthy"
+            assert catalog["web-app"]["summary"] == "2/2 Ready"
+
+            guests = {g["vmid"]: g for g in snap["topology"][0]["guests"]}
+            assert guests[101]["cpu_ratio"] == 0.1
+            assert guests[101]["mem_ratio"] == 0.25
+            assert guests[102]["k8s_node"] == "homelab-k3s-01"
+            assert guests[102]["k8s_node_detail"] == {
+                "name": "homelab-k3s-01",
+                "ready": True,
+                "pods_running": 6,
+                "pods_total": 7,
+                "cpu_ratio": 0.25,
+                "mem_ratio": 0.5,
+            }
+
+            attention_ids = [item["id"] for item in snap["attention_items"]]
+            assert "alert:fp-real" in attention_ids
+            assert "alert:fp-watchdog" not in attention_ids
+            assert "alert:fp-inhibitor" not in attention_ids
+            pod_attention = [
+                item for item in snap["attention_items"] if item["kind"] == "pod_restarts"
+            ]
+            assert [item["count"] for item in pod_attention] == [25, 8, 5, 3, 2]
+            assert pod_attention[0]["severity"] == "danger"
+            assert "argocd-app:media-stack" in attention_ids
+            assert "pve-mem:pve" in attention_ids
+            assert "pve-storage:pve/local-lvm" in attention_ids
+            assert "pve-storage:pve/archive" not in attention_ids

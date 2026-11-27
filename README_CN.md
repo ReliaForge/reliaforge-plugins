@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-本仓库提供 [ReliaForge](https://reliaforge.dev/zh/) 的官方基础设施、可观测性、GitOps、操作审计与控制台外观插件。
+本仓库提供 [ReliaForge](https://reliaforge.dev/zh/) 的官方基础设施、可观测性、GitOps 与操作审计插件。
 
 所有插件通过同一个 Python 分发包发布，并声明 `reliaforge.plugins` 入口点（`official = "reliaforge_plugins.plugins"`）。每个插件独立维护自身的 `manifest.json`、配置模型、后端路由，以及位于 `ui/dist/` 的预编译 Vite ESM 前端包。
 
@@ -14,7 +14,6 @@
 - `observability`：Prometheus 安全预设指标查询、Loki 参数化日志检索及 Alertmanager 告警与静默管理。
 - `gitops_argocd`：Argo CD 应用状态查看、刷新与受控同步操作。
 - `infra_overview`：跨插件聚合基础设施拓扑、服务目录导航及控制台总览挂件。
-- `homoshell_theme`：可选的复古终端风控制台主题（`homoshell-pc98`），后端零副作用。
 
 ## 安装
 
@@ -24,7 +23,7 @@
 python -m pip install "reliaforge-plugins[all]"
 ```
 
-也可以按需安装单个插件 extras（`ops-audit`、`proxmox`、`kubernetes`、`observability`、`gitops-argocd`、`infra-overview`、`homoshell-theme`）。
+也可以按需安装单个插件 extras（`ops-audit`、`proxmox`、`kubernetes`、`observability`、`gitops-argocd`、`infra-overview`）。
 
 ## 配置示例
 

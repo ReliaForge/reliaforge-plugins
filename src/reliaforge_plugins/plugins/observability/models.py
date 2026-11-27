@@ -146,6 +146,7 @@ class AlertItem(BaseModel):
     summary: str
     starts_at: str
     labels: dict[str, str]
+    is_meta: bool = False
 
 
 class SilenceItem(BaseModel):
@@ -169,6 +170,9 @@ class AlertsResponse(BaseModel):
 
     configured: bool
     read_only: bool
+    firing_count: int = 0
+    silenced_count: int = 0
+    meta_count: int = 0
     alerts: list[AlertItem]
     silences: list[SilenceItem]
 

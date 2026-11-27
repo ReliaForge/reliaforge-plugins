@@ -561,10 +561,13 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
         try:
             cap_sum = loop.run_until_complete(inv.get_summary())
             cap_wk = loop.run_until_complete(inv.list_workloads())
+            cap_pods = loop.run_until_complete(inv.list_pods())
         finally:
             loop.close()
         assert cap_sum.counts.deployments == 1
         assert len(cap_wk) == 2
+        assert len(cap_pods) == 1
+        assert cap_pods[0].restarts == 1
 
 
 def test_kubernetes_logs_sse_and_guarded_actions(

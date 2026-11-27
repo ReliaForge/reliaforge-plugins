@@ -2,7 +2,7 @@
   "id": "proxmox",
   "name": "Proxmox VE",
   "version": "1.0.0",
-  "description": "Proxmox VE cluster inventory, RRD telemetry, task logs, syslog, guarded guest actions, and LXC terminal.",
+  "description": "Proxmox VE nodes, VMs, containers, storage, telemetry, and LXC terminal.",
   "api_version": "v1",
   "entrypoint": "plugin:Plugin",
   "dependencies": [
@@ -22,8 +22,8 @@
     "ui_mode": "esm",
     "nav": [
       {
-        "label": "Proxmox VE",
-        "label_zh": "Proxmox VE",
+        "label": "Proxmox",
+        "label_zh": "Proxmox",
         "path": "",
         "icon": "server",
         "order": 20,

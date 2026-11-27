@@ -2,7 +2,7 @@
   "id": "gitops_argocd",
   "name": "GitOps Argo CD",
   "version": "1.0.0",
-  "description": "Argo CD application visibility, sync diagnostics, and guarded refresh or sync actions.",
+  "description": "Argo CD application sync status, resource tree, and guarded sync.",
   "api_version": "v1",
   "entrypoint": "plugin:Plugin",
   "dependencies": [
@@ -18,11 +18,11 @@
     "ui_mode": "esm",
     "nav": [
       {
-        "label": "Argo CD",
-        "label_zh": "GitOps 发布",
+        "label": "GitOps",
+        "label_zh": "GitOps",
         "path": "",
         "icon": "git-branch",
-        "order": 50,
+        "order": 40,
         "section": "workspace"
       }
     ],

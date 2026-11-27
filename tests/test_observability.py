@@ -206,6 +206,27 @@ def _handle_alertmanager(
                     "status": {"state": "suppressed", "inhibitedBy": ["fp-001"]},
                     "startsAt": "2026-11-27T10:05:00Z",
                 },
+                {
+                    "fingerprint": "fp-meta-1",
+                    "labels": {"alertname": "Watchdog", "severity": "none"},
+                    "annotations": {"summary": "Dead man's switch"},
+                    "status": {"state": "active"},
+                    "startsAt": "2026-11-27T09:00:00Z",
+                },
+                {
+                    "fingerprint": "fp-meta-2",
+                    "labels": {"alertname": "InfoInhibitor", "severity": "none"},
+                    "annotations": {"summary": "Inhibitor"},
+                    "status": {"state": "active"},
+                    "startsAt": "2026-11-27T09:00:00Z",
+                },
+                {
+                    "fingerprint": "fp-meta-3",
+                    "labels": {"alertname": "CustomInfo", "severity": "none"},
+                    "annotations": {"summary": "Info notice"},
+                    "status": {"state": "active"},
+                    "startsAt": "2026-11-27T09:05:00Z",
+                },
             ],
         )
     if path == "/api/v2/silences" and request.method == "GET":
@@ -336,6 +357,9 @@ def test_observability_unconfigured_and_partial_backends(
         assert client.get("/api/v1/plugins/observability/alerts").json() == {
             "configured": False,
             "read_only": True,
+            "firing_count": 0,
+            "silenced_count": 0,
+            "meta_count": 0,
             "alerts": [],
             "silences": [],
         }
@@ -476,8 +500,17 @@ async def test_observability_logs_metrics_alerts_and_silence_workflow(
 
             alerts_res = client.get("/api/v1/plugins/observability/alerts")
             assert alerts_res.status_code == 200
-            assert len(alerts_res.json()["alerts"]) == 3
-            silence_item = alerts_res.json()["silences"][0]
+            alerts_body = alerts_res.json()
+            assert alerts_body["firing_count"] == 1
+            assert alerts_body["silenced_count"] == 1
+            assert alerts_body["meta_count"] == 3
+            assert len(alerts_body["alerts"]) == 6
+            by_fp = {item["fingerprint"]: item for item in alerts_body["alerts"]}
+            assert by_fp["fp-001"]["is_meta"] is False
+            assert by_fp["fp-meta-1"]["is_meta"] is True
+            assert by_fp["fp-meta-2"]["is_meta"] is True
+            assert by_fp["fp-meta-3"]["is_meta"] is True
+            silence_item = alerts_body["silences"][0]
             assert silence_item["id"] == "sil-001"
             assert silence_item["matchers"][1] == {
                 "name": "env",
@@ -492,7 +525,13 @@ async def test_observability_logs_metrics_alerts_and_silence_workflow(
                 "configured": True,
                 "firing": 1,
                 "silenced": 1,
+                "meta": 3,
             }
+            alert_summary = await obs_plugin.service.get_alert_summary()
+            assert alert_summary["firing"] == 1
+            assert alert_summary["silenced"] == 1
+            assert alert_summary["meta"] == 3
+            assert [item["fingerprint"] for item in alert_summary["active_alerts"]] == ["fp-001"]
 
             _verify_silence_mutations(app, client, posted_silences, deleted_silences)
 

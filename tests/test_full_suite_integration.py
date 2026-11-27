@@ -1,4 +1,4 @@
-"""End-to-end integration test loading all 7 official plugins together in ReliaForge."""
+"""End-to-end integration test loading all 6 official plugins together in ReliaForge."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from reliaforge.config import AppSettings
 
 ALL_OFFICIAL_PLUGINS = {
     "gitops_argocd",
-    "homoshell_theme",
     "infra_overview",
     "kubernetes",
     "observability",
@@ -19,8 +18,8 @@ ALL_OFFICIAL_PLUGINS = {
 }
 
 
-def test_all_seven_plugins_boot_and_serve_catalog_and_ui_assets() -> None:
-    """All 7 plugins resolve optional dependencies cleanly and boot together."""
+def test_all_six_plugins_boot_and_serve_catalog_and_ui_assets() -> None:
+    """All 6 plugins resolve optional dependencies cleanly and boot together."""
 
     plugins_root = Path(__file__).resolve().parents[1] / "src" / "reliaforge_plugins" / "plugins"
     settings = AppSettings(
@@ -49,10 +48,7 @@ def test_all_seven_plugins_boot_and_serve_catalog_and_ui_assets() -> None:
             assert asset_resp.status_code == 200
             assert "text/javascript" in asset_resp.headers["content-type"]
             assert asset_resp.headers["x-content-type-options"] == "nosniff"
-            if plugin_id == "homoshell_theme":
-                assert "homoshell-pc98" in asset_resp.text
-            else:
-                assert "__RELIAFORGE_HOST__" in asset_resp.text
+            assert "__RELIAFORGE_HOST__" in asset_resp.text
 
         # infra_overview aggregates all 5 optional providers cleanly even when unconfigured
         snap_resp = client.get("/api/v1/plugins/infra_overview/snapshot")
@@ -67,8 +63,8 @@ def test_all_seven_plugins_boot_and_serve_catalog_and_ui_assets() -> None:
             "ops_audit",
         }
 
-        # ops_audit captures platform lifecycle event when restarting homoshell_theme
-        restart_resp = client.post("/api/v1/plugins/homoshell_theme/restart")
+        # ops_audit captures platform lifecycle event when restarting infra_overview
+        restart_resp = client.post("/api/v1/plugins/infra_overview/restart")
         assert restart_resp.status_code == 200
         audit_resp = client.get("/api/v1/plugins/ops_audit/entries")
         assert audit_resp.status_code == 200

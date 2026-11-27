@@ -2,7 +2,7 @@
   "id": "kubernetes",
   "name": "Kubernetes",
   "version": "1.0.0",
-  "description": "Inspect Kubernetes clusters, workloads, pods, Gateway API network, storage, events, SSE logs, exec terminal, and guarded actions.",
+  "description": "Kubernetes workloads, pods, network, storage, live logs, and exec.",
   "api_version": "v1",
   "entrypoint": "plugin:Plugin",
   "dependencies": [
@@ -23,7 +23,7 @@
     "nav": [
       {
         "label": "Kubernetes",
-        "label_zh": "Kubernetes 集群",
+        "label_zh": "Kubernetes",
         "path": "",
         "icon": "boxes",
         "order": 30,

@@ -2,8 +2,8 @@
 
 [简体中文](README_CN.md)
 
-This repository provides the official infrastructure, observability, GitOps, audit, and console
-appearance plugins for [ReliaForge](https://reliaforge.dev/).
+This repository provides the official infrastructure, observability, GitOps, and audit
+plugins for [ReliaForge](https://reliaforge.dev/).
 
 Plugins are packaged in a single Python distribution that exposes the `reliaforge.plugins` entry
 point (`official = "reliaforge_plugins.plugins"`). Each plugin owns its manifest, settings, backend
@@ -17,7 +17,6 @@ API router, and optional pre-built Vite ESM console bundle under `ui/dist/`.
 - `observability`: Read-only Prometheus metrics, Loki log queries, and Alertmanager alert/silence management.
 - `gitops_argocd`: Argo CD application status, refresh, and guarded sync operations.
 - `infra_overview`: Cross-provider topology summary, service catalog links, and console overview widgets.
-- `homoshell_theme`: Optional retro console appearance theme (`homoshell-pc98`) without backend side effects.
 
 ## Installation
 
@@ -29,7 +28,7 @@ python -m pip install "reliaforge-plugins[all]"
 ```
 
 Or install only specific plugin extras (`ops-audit`, `proxmox`, `kubernetes`, `observability`,
-`gitops-argocd`, `infra-overview`, `homoshell-theme`).
+`gitops-argocd`, `infra-overview`).
 
 ## Example environment settings
 

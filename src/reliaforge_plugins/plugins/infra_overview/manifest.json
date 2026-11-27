@@ -2,7 +2,7 @@
   "id": "infra_overview",
   "name": "Infrastructure Overview",
   "version": "1.0.0",
-  "description": "Cross-layer infrastructure topology, service catalog, and health aggregation across optional platform providers.",
+  "description": "Cross-layer infrastructure topology and service status overview.",
   "api_version": "v1",
   "entrypoint": "plugin:Plugin",
   "dependencies": [
@@ -38,8 +38,8 @@
     "ui_mode": "esm",
     "nav": [
       {
-        "label": "Infrastructure",
-        "label_zh": "基础设施全景",
+        "label": "Overview",
+        "label_zh": "总览",
         "path": "",
         "icon": "layers",
         "order": 10,

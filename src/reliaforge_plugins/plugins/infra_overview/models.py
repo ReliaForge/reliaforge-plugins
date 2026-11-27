@@ -38,8 +38,12 @@ class CatalogItemConfig(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     category: str = Field(default="Apps", min_length=1, max_length=64)
     workload_ref: str | None = Field(default=None, max_length=200)
+    proxmox_vmid: int | None = Field(default=None, ge=1)
     summary: str | None = Field(default=None, max_length=200)
     links: list[DeepLink] = Field(default_factory=list)
+
+
+CatalogEntryConfig = CatalogItemConfig
 
 
 class ProviderHealthSummary(BaseModel):
@@ -50,6 +54,20 @@ class ProviderHealthSummary(BaseModel):
     id: str
     status: Literal["healthy", "degraded", "unavailable"]
     summary: str
+    metrics: dict[str, int] = Field(default_factory=dict)
+
+
+class TopologyK8sNodeDetail(BaseModel):
+    """Kubernetes node metrics attached to a mapped Proxmox guest."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    ready: bool = True
+    pods_running: int = 0
+    pods_total: int = 0
+    cpu_ratio: float | None = None
+    mem_ratio: float | None = None
 
 
 class TopologyGuest(BaseModel):
@@ -61,7 +79,10 @@ class TopologyGuest(BaseModel):
     kind: str
     name: str
     status: str
+    cpu_ratio: float | None = None
+    mem_ratio: float | None = None
     k8s_node: str | None = None
+    k8s_node_detail: TopologyK8sNodeDetail | None = None
 
 
 class TopologyHost(BaseModel):
@@ -86,15 +107,17 @@ class KubernetesOverviewSummary(BaseModel):
     pods_running: int = 0
     pods_total: int = 0
     warning_events: int = 0
+    restarting_pods: int = 0
 
 
 class AlertsOverviewSummary(BaseModel):
-    """Compact Alertmanager firing and silenced alert counts."""
+    """Compact Alertmanager firing, silenced, and meta alert counts."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     firing: int = 0
     silenced: int = 0
+    meta: int = 0
 
 
 class ArgoCdOverviewSummary(BaseModel):
@@ -105,6 +128,8 @@ class ArgoCdOverviewSummary(BaseModel):
     total: int = 0
     synced: int = 0
     healthy: int = 0
+    out_of_sync: int = 0
+    degraded: int = 0
 
 
 class RecentAuditItem(BaseModel):
@@ -125,17 +150,33 @@ class RecentAuditItem(BaseModel):
 
 
 class CatalogEntryView(BaseModel):
-    """Resolved service catalog entry enriched with workload readiness."""
+    """Resolved service catalog entry enriched with workload or guest readiness."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str
     name: str
     category: str
-    status: Literal["healthy", "degraded", "unknown"]
+    status: Literal["healthy", "degraded", "stopped", "unknown"]
     summary: str
     workload_ref: str | None = None
+    proxmox_vmid: int | None = None
     links: list[DeepLink] = Field(default_factory=list)
+
+
+class AttentionItem(BaseModel):
+    """Actionable anomaly surfaced in the overview attention strip."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str
+    source: Literal["observability", "kubernetes", "gitops_argocd", "proxmox"]
+    severity: Literal["warning", "danger"]
+    kind: str
+    target: str
+    count: int | None = None
+    detail: str
+    route: str
 
 
 class InfraSnapshotResponse(BaseModel):
@@ -145,6 +186,7 @@ class InfraSnapshotResponse(BaseModel):
 
     generated_at: datetime
     providers: list[ProviderHealthSummary]
+    attention_items: list[AttentionItem] = Field(default_factory=list)
     topology: list[TopologyHost]
     kubernetes: KubernetesOverviewSummary
     alerts: AlertsOverviewSummary

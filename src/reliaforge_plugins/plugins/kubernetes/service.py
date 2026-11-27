@@ -1290,6 +1290,20 @@ class KubernetesInventoryCapability:
         response = await self._service.list_workloads(namespace=namespace, kind=kind)
         return response.workloads
 
+    async def list_pods(
+        self,
+        *,
+        namespace: str | None = None,
+        label_selector: str | None = None,
+    ) -> list[KubePodItem]:
+        if not self._service.is_configured:
+            return []
+        response = await self._service.list_pods(
+            namespace=namespace,
+            label_selector=label_selector,
+        )
+        return response.pods
+
 
 class KubernetesLogsCapability:
     """Read-only capability facade exposed as kubernetes.logs."""

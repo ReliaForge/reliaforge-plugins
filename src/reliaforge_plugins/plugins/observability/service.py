@@ -53,6 +53,7 @@ from .models import (
 from .settings import ObservabilitySettings
 
 _SILENCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_META_ALERT_NAMES = frozenset({"Watchdog", "InfoInhibitor"})
 
 
 @dataclass(frozen=True)
@@ -249,28 +250,48 @@ def _format_metric_card(
     )
 
 
-def _parse_alertmanager_alerts(raw: object) -> list[AlertItem]:
+def _is_meta_alert(alertname: str, severity: str) -> bool:
+    return alertname in _META_ALERT_NAMES or severity.strip().lower() == "none"
+
+
+def _analyze_alertmanager_alerts(raw: object) -> tuple[list[AlertItem], int, int, int]:
     if not isinstance(raw, list):
-        return []
+        return [], 0, 0, 0
     alerts: list[AlertItem] = []
+    firing_count = 0
+    silenced_count = 0
+    meta_count = 0
     for item in raw:
         obj = _as_dict(item)
         labels = {str(k): str(v) for k, v in _as_dict(obj.get("labels")).items()}
         annotations = _as_dict(obj.get("annotations"))
         status_block = _as_dict(obj.get("status"))
+        alertname = labels.get("alertname", "UnknownAlert")
+        severity = labels.get("severity", "unknown")
+        state = str(status_block.get("state") or "active")
+        is_meta = _is_meta_alert(alertname, severity)
         alerts.append(
             AlertItem(
                 fingerprint=str(obj.get("fingerprint") or ""),
-                alertname=labels.get("alertname", "UnknownAlert"),
-                severity=labels.get("severity", "unknown"),
+                alertname=alertname,
+                severity=severity,
                 namespace=labels.get("namespace", ""),
-                state=str(status_block.get("state") or "active"),
+                state=state,
                 summary=str(annotations.get("summary") or annotations.get("description") or ""),
                 starts_at=str(obj.get("startsAt") or ""),
                 labels=labels,
+                is_meta=is_meta,
             )
         )
-    return alerts
+        if is_meta:
+            meta_count += 1
+            continue
+        if state == "active":
+            firing_count += 1
+        silenced_by = status_block.get("silencedBy")
+        if isinstance(silenced_by, list) and len(silenced_by) > 0:
+            silenced_count += 1
+    return alerts, firing_count, silenced_count, meta_count
 
 
 def _parse_alertmanager_silences(raw: object) -> list[SilenceItem]:
@@ -617,6 +638,9 @@ class ObservabilityService:
             return AlertsResponse(
                 configured=False,
                 read_only=self._settings.read_only,
+                firing_count=0,
+                silenced_count=0,
+                meta_count=0,
                 alerts=[],
                 silences=[],
             )
@@ -635,18 +659,20 @@ class ObservabilityService:
             ),
         )
         self._am_healthy = True
+        alerts, firing_count, silenced_count, meta_count = _analyze_alertmanager_alerts(alerts_raw)
         return AlertsResponse(
             configured=True,
             read_only=self._settings.read_only,
-            alerts=_parse_alertmanager_alerts(alerts_raw),
+            firing_count=firing_count,
+            silenced_count=silenced_count,
+            meta_count=meta_count,
+            alerts=alerts,
             silences=_parse_alertmanager_silences(silences_raw),
         )
 
-    async def get_alert_counts(self) -> dict[str, int | bool]:
-        """Capability method consumed by infra_overview (observability.alerts)."""
-
+    async def _fetch_analyzed_alerts(self) -> tuple[list[AlertItem], int, int, int] | None:
         if self._settings.alertmanager_url is None or self._am_client is None:
-            return {"configured": False, "firing": 0, "silenced": 0}
+            return None
         raw_alerts = await self._request_raw_json(
             self._am_client,
             "GET",
@@ -654,17 +680,41 @@ class ObservabilityService:
             backend="alertmanager",
         )
         self._am_healthy = True
-        firing = 0
-        silenced = 0
-        if isinstance(raw_alerts, list):
-            for item in raw_alerts:
-                status_block = _as_dict(_as_dict(item).get("status"))
-                if str(status_block.get("state") or "") == "active":
-                    firing += 1
-                silenced_by = status_block.get("silencedBy")
-                if isinstance(silenced_by, list) and len(silenced_by) > 0:
-                    silenced += 1
-        return {"configured": True, "firing": firing, "silenced": silenced}
+        return _analyze_alertmanager_alerts(raw_alerts)
+
+    async def get_alert_counts(self) -> dict[str, int | bool]:
+        """Capability method consumed by infra_overview (observability.alerts)."""
+
+        analyzed = await self._fetch_analyzed_alerts()
+        if analyzed is None:
+            return {"configured": False, "firing": 0, "silenced": 0, "meta": 0}
+        _, firing, silenced, meta = analyzed
+        return {"configured": True, "firing": firing, "silenced": silenced, "meta": meta}
+
+    async def get_alert_summary(self) -> dict[str, Any]:
+        """Extended summary returning counts and active non-meta alerts for infra_overview."""
+
+        analyzed = await self._fetch_analyzed_alerts()
+        if analyzed is None:
+            return {
+                "configured": False,
+                "firing": 0,
+                "silenced": 0,
+                "meta": 0,
+                "active_alerts": [],
+            }
+        alerts, firing, silenced, meta = analyzed
+        return {
+            "configured": True,
+            "firing": firing,
+            "silenced": silenced,
+            "meta": meta,
+            "active_alerts": [
+                alert.model_dump()
+                for alert in alerts
+                if not alert.is_meta and alert.state == "active"
+            ],
+        }
 
     def preview_create_silence(
         self,
