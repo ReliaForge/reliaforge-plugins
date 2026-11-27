@@ -20,8 +20,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://reliaforge.dev/"
 Documentation = "https://reliaforge.dev/"
-Repository = "https://github.com/SajoLuo/reliaforge-plugins.git"
-Issues = "https://github.com/SajoLuo/reliaforge-plugins/issues"
+Repository = "https://github.com/ReliaForge/reliaforge-plugins.git"
+Issues = "https://github.com/ReliaForge/reliaforge-plugins/issues"
 
 [project.entry-points."reliaforge.plugins"]
 official = "reliaforge_plugins.plugins"

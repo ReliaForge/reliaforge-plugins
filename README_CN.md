@@ -17,7 +17,7 @@
 
 ## 安装
 
-在已安装 [`reliaforge-backend`](https://github.com/SajoLuo/reliaforge-backend) 的 Python 3.11+ 环境中安装：
+在已安装 [`reliaforge-backend`](https://github.com/ReliaForge/reliaforge-backend) 的 Python 3.11+ 环境中安装：
 
 ```bash
 python -m pip install "reliaforge-plugins[all]"

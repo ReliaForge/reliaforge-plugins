@@ -20,7 +20,7 @@ API router, and optional pre-built Vite ESM console bundle under `ui/dist/`.
 
 ## Installation
 
-Install alongside [`reliaforge-backend`](https://github.com/SajoLuo/reliaforge-backend) in a Python
+Install alongside [`reliaforge-backend`](https://github.com/ReliaForge/reliaforge-backend) in a Python
 3.11+ environment:
 
 ```bash
