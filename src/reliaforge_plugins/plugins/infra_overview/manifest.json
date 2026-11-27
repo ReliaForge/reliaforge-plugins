@@ -1,0 +1,51 @@
+{
+  "id": "infra_overview",
+  "name": "Infrastructure Overview",
+  "version": "1.0.0",
+  "description": "Cross-layer infrastructure topology, service catalog, and health aggregation across optional platform providers.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [
+    {
+      "id": "proxmox",
+      "version": "^1.0.0",
+      "optional": true
+    },
+    {
+      "id": "kubernetes",
+      "version": "^1.0.0",
+      "optional": true
+    },
+    {
+      "id": "observability",
+      "version": "^1.0.0",
+      "optional": true
+    },
+    {
+      "id": "gitops_argocd",
+      "version": "^1.0.0",
+      "optional": true
+    },
+    {
+      "id": "ops_audit",
+      "version": "^1.0.0",
+      "optional": true
+    }
+  ],
+  "capabilities": ["infra_overview.topology"],
+  "frontend": {
+    "category": "Infrastructure",
+    "ui_mode": "esm",
+    "nav": [
+      {
+        "label": "Infrastructure",
+        "label_zh": "基础设施全景",
+        "path": "",
+        "icon": "layers",
+        "order": 10,
+        "section": "workspace"
+      }
+    ],
+    "provides_themes": []
+  }
+}
