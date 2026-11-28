@@ -19,6 +19,13 @@ RUN node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.
  && npm run build
 
 FROM python:3.12-slim AS runtime
+LABEL org.opencontainers.image.source="https://github.com/ReliaForge/reliaforge-plugins" \
+      org.opencontainers.image.url="https://reliaforge.dev/" \
+      org.opencontainers.image.documentation="https://docs.reliaforge.dev/" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.title="ReliaForge" \
+      org.opencontainers.image.description="Self-hosted console, FastAPI plugin runtime, and official infrastructure plugins."
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     RELIAFORGE_HOST=0.0.0.0 \

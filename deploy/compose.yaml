@@ -1,0 +1,24 @@
+services:
+  reliaforge:
+    image: ghcr.io/reliaforge/reliaforge:latest
+    container_name: reliaforge
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      RELIAFORGE_ENVIRONMENT: production
+      RELIAFORGE_HOST: 0.0.0.0
+      RELIAFORGE_PORT: "8000"
+      RELIAFORGE_AUTH_MODE: proxy
+      RELIAFORGE_PROXY_TRUSTED_NETWORKS: '["198.51.100.0/24"]'
+      RELIAFORGE_PROXY_SHARED_SECRET: "replace-with-32-char-random-secret-here"
+      RELIAFORGE_OPS_AUDIT_DB_PATH: /data/audit.sqlite3
+      # Optional: connect the upstream systems you run
+      RELIAFORGE_PROXMOX_API_URL: https://pve.example.com:8006
+      RELIAFORGE_PROXMOX_TOKEN_ID: example-ops@pve!reliaforge
+      RELIAFORGE_PROXMOX_TOKEN_SECRET: "replace-with-pve-token-secret"
+    volumes:
+      - reliaforge-data:/data
+
+volumes:
+  reliaforge-data:

@@ -2,7 +2,21 @@
 
 [English](README.md)
 
-[ReliaForge](https://reliaforge.dev/?lang=zh) 的官方基础设施插件包，通过同一个 Python 包发布（注册 `reliaforge.plugins` 入口点），自带预编译的 `ui/dist/` 前端模块以及单容器 `deploy/Dockerfile`。
+[ReliaForge](https://reliaforge.dev/?lang=zh) 的官方基础设施插件包，同时构建并发布包含前端控制台、FastAPI 后端与全部六个官方插件的单容器镜像 `ghcr.io/reliaforge/reliaforge:latest`。
+
+## Docker Compose 快速启动
+
+直接使用 [`deploy/compose.yaml`](deploy/compose.yaml)：
+
+```bash
+docker compose -f deploy/compose.yaml up -d
+```
+
+或直接拉取镜像：
+
+```bash
+docker pull ghcr.io/reliaforge/reliaforge:latest
+```
 
 ## 内置插件
 
@@ -13,7 +27,7 @@
 - `observability` - Prometheus 指标查询、Loki 日志检索与 Alertmanager 告警静默。
 - `ops_audit` - 本地 SQLite 操作审计表（`ops_audit.recorder`），供同进程其他插件调用记录。
 
-## 安装
+## Python 包安装
 
 装入已有 [`reliaforge-backend`](https://github.com/ReliaForge/reliaforge-backend) 的 Python 3.11+ 环境：
 
@@ -28,15 +42,15 @@ python -m pip install "reliaforge-plugins[all]"
 环境变量统一使用 `RELIAFORGE_<PLUGIN_ID>_` 前缀：
 
 ```env
-RELIAFORGE_OPS_AUDIT_DB_PATH=/var/lib/reliaforge/audit.sqlite3
-RELIAFORGE_PROXMOX_API_URL=https://proxmox.example.com:8006/api2/json
+RELIAFORGE_OPS_AUDIT_DB_PATH=/data/audit.sqlite3
+RELIAFORGE_PROXMOX_API_URL=https://proxmox.example.com:8006
 RELIAFORGE_PROXMOX_TOKEN_ID=example-auditor@pve!reliaforge
 RELIAFORGE_PROXMOX_TOKEN_SECRET=example-token-placeholder
 RELIAFORGE_GITOPS_ARGOCD_ARGOCD_URL=https://argocd.example.com
 RELIAFORGE_GITOPS_ARGOCD_API_TOKEN=example-token-placeholder
 ```
 
-完整环境变量与单容器构建方法见[接入基础设施插件](https://docs.reliaforge.dev/zh/guide/infrastructure-suite.html)。
+完整环境变量与安全白名单配置见[接入基础设施套件](https://docs.reliaforge.dev/zh/guide/infrastructure-suite.html)。
 
 ## 本地开发与检查
 

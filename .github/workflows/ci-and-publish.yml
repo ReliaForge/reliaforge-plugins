@@ -1,0 +1,139 @@
+name: CI and GHCR Image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  quality:
+    name: Python and UI Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout reliaforge-backend
+        uses: actions/checkout@v4
+        with:
+          repository: ReliaForge/reliaforge-backend
+          path: reliaforge-backend
+
+      - name: Checkout reliaforge-frontend
+        uses: actions/checkout@v4
+        with:
+          repository: ReliaForge/reliaforge-frontend
+          path: reliaforge-frontend
+
+      - name: Checkout reliaforge-plugins
+        uses: actions/checkout@v4
+        with:
+          path: reliaforge-plugins
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build and test plugin UI workspaces
+        working-directory: reliaforge-plugins
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run ruff, mypy, pytest, and hygiene scan
+        working-directory: reliaforge-plugins
+        run: |
+          uv venv
+          uv pip install -e "../reliaforge-backend" -e ".[dev]"
+          uv run --no-sync ruff check .
+          uv run --no-sync mypy
+          uv run --no-sync pytest
+          uv run --no-sync python scripts/check_open_source_hygiene.py .
+
+  publish-ghcr:
+    name: Build, Smoke-Test, and Push GHCR Image
+    needs: quality
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout reliaforge-backend
+        uses: actions/checkout@v4
+        with:
+          repository: ReliaForge/reliaforge-backend
+          path: reliaforge-backend
+
+      - name: Checkout reliaforge-frontend
+        uses: actions/checkout@v4
+        with:
+          repository: ReliaForge/reliaforge-frontend
+          path: reliaforge-frontend
+
+      - name: Checkout reliaforge-plugins
+        uses: actions/checkout@v4
+        with:
+          path: reliaforge-plugins
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: reliaforge-plugins/deploy/Dockerfile
+          load: true
+          tags: ghcr.io/reliaforge/reliaforge:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test single-container console and API
+        run: |
+          docker run -d --name rf-smoke --network host \
+            -e RELIAFORGE_ENVIRONMENT=production \
+            -e RELIAFORGE_HOST=127.0.0.1 \
+            -e RELIAFORGE_PORT=8000 \
+            -e RELIAFORGE_AUTH_MODE=proxy \
+            -e RELIAFORGE_PROXY_TRUSTED_NETWORKS='["127.0.0.1/32"]' \
+            -e RELIAFORGE_PROXY_SHARED_SECRET="replace-smoke-test-32char-secret-value!!" \
+            -e RELIAFORGE_OPS_AUDIT_DB_PATH=/tmp/rf-smoke-audit.sqlite3 \
+            ghcr.io/reliaforge/reliaforge:smoke
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/api/v1/live >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:8000/api/v1/live
+          curl -fsS http://127.0.0.1:8000/api/v1/status | grep -q '"running":6'
+          curl -fsS http://127.0.0.1:8000/ | grep -qi '<!doctype html>'
+          docker rm -f rf-smoke
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push ghcr.io/reliaforge/reliaforge tags
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:latest
+          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:0.1.0
+          docker tag ghcr.io/reliaforge/reliaforge:smoke "ghcr.io/reliaforge/reliaforge:sha-${SHORT_SHA}"
+          docker push ghcr.io/reliaforge/reliaforge:latest
+          docker push ghcr.io/reliaforge/reliaforge:0.1.0
+          docker push "ghcr.io/reliaforge/reliaforge:sha-${SHORT_SHA}"
