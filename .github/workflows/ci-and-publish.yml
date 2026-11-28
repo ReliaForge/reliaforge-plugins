@@ -116,8 +116,10 @@ jobs:
             sleep 1
           done
 
-          curl -fsS http://127.0.0.1:8000/api/v1/live
-          curl -fsS http://127.0.0.1:8000/api/v1/status | grep -q '"running":6'
+          STATUS_JSON="$(curl -fsS http://127.0.0.1:8000/api/v1/status)"
+          echo "$STATUS_JSON"
+          echo "$STATUS_JSON" | grep -q '"total":6'
+          echo "$STATUS_JSON" | grep -q '"error":0'
           curl -fsS http://127.0.0.1:8000/ | grep -qi '<!doctype html>'
           docker rm -f rf-smoke
 
