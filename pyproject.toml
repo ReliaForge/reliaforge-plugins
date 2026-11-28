@@ -19,7 +19,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://reliaforge.dev/"
-Documentation = "https://reliaforge.dev/"
+Documentation = "https://docs.reliaforge.dev/"
 Repository = "https://github.com/ReliaForge/reliaforge-plugins.git"
 Issues = "https://github.com/ReliaForge/reliaforge-plugins/issues"
 
