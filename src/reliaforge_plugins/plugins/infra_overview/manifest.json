@@ -30,6 +30,21 @@
       "id": "ops_audit",
       "version": "^1.0.0",
       "optional": true
+    },
+    {
+      "id": "docker_compose",
+      "version": "^1.0.0",
+      "optional": true
+    },
+    {
+      "id": "edge_health",
+      "version": "^1.0.0",
+      "optional": true
+    },
+    {
+      "id": "storage_backup",
+      "version": "^1.0.0",
+      "optional": true
     }
   ],
   "capabilities": ["infra_overview.topology"],

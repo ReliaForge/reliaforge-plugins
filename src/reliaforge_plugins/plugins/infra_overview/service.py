@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
+from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
+from urllib.parse import quote
 
 from pydantic import BaseModel
 from reliaforge.plugins.context import (
@@ -25,10 +26,13 @@ from .models import (
     AttentionItem,
     CatalogEntryView,
     CatalogItemConfig,
+    DockerOverviewSummary,
+    EdgeHealthOverviewSummary,
     InfraSnapshotResponse,
     KubernetesOverviewSummary,
     ProviderHealthSummary,
     RecentAuditItem,
+    StorageBackupOverviewSummary,
     TopologyGuest,
     TopologyHost,
     TopologyK8sNodeDetail,
@@ -36,6 +40,7 @@ from .models import (
 from .settings import InfraOverviewSettings
 
 _T = TypeVar("_T")
+_SummaryT = TypeVar("_SummaryT", bound=BaseModel)
 _PVE_PRESSURE_WARN = 0.80
 _PVE_PRESSURE_DANGER = 0.90
 _RECENT_RESTART_WINDOW = timedelta(hours=24)
@@ -72,6 +77,41 @@ class ArgoCdApplicationsProtocol(Protocol):
     """Caller-owned interface for argocd.applications capability."""
 
     async def get_summary(self) -> Any: ...
+
+
+@runtime_checkable
+class DockerInventoryProtocol(Protocol):
+    """Caller-owned interface for docker.inventory capability."""
+
+    async def get_summary(self) -> Any: ...
+
+
+@runtime_checkable
+class EdgeHealthProtocol(Protocol):
+    """Caller-owned interface for edge.health capability."""
+
+    async def get_summary(self) -> Any: ...
+
+
+@runtime_checkable
+class StorageBackupProtocol(Protocol):
+    """Caller-owned interface for storage.backup capability."""
+
+    async def get_summary(self) -> Any: ...
+
+
+class _SummaryProviderProtocol(Protocol):
+    async def get_summary(self) -> Any: ...
+
+
+_SummaryProtoT = TypeVar("_SummaryProtoT", bound=_SummaryProviderProtocol)
+
+
+@dataclass(frozen=True)
+class _OptionalSummaryResult(Generic[_SummaryT]):
+    provider: ProviderHealthSummary | None
+    summary: _SummaryT | None = None
+    attention_items: list[AttentionItem] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -414,6 +454,21 @@ def _resolve_catalog(
     return entries
 
 
+def _extract_alert_subject(alert: Mapping[str, Any]) -> str:
+    labels_raw = alert.get("labels")
+    labels = labels_raw if isinstance(labels_raw, Mapping) else {}
+    for candidate in (
+        alert.get("job_name"),
+        labels.get("job_name"),
+        alert.get("pod"),
+        labels.get("pod"),
+    ):
+        cleaned = str(candidate or "").strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def _alert_attention_items(active_alerts: list[dict[str, Any]]) -> list[AttentionItem]:
     items: list[AttentionItem] = []
     for idx, alert in enumerate(active_alerts):
@@ -426,7 +481,9 @@ def _alert_attention_items(active_alerts: list[dict[str, Any]]) -> list[Attentio
             "danger" if raw_sev in {"critical", "danger", "error", "page"} else "warning"
         )
         fp = str(alert.get("fingerprint") or "").strip() or f"{alertname}-{idx}"
-        target = f"{namespace}/{alertname}" if namespace else alertname
+        base_target = f"{namespace}/{alertname}" if namespace else alertname
+        subject = _extract_alert_subject(alert)
+        target = f"{base_target} · {subject}" if subject else base_target
         items.append(
             AttentionItem(
                 id=f"alert:{fp}",
@@ -436,7 +493,7 @@ def _alert_attention_items(active_alerts: list[dict[str, Any]]) -> list[Attentio
                 target=target,
                 count=None,
                 detail=str(alert.get("summary") or raw_sev),
-                route="/p/observability",
+                route="/p/observability?tab=alerts",
             )
         )
     return items
@@ -528,7 +585,7 @@ def _pod_attention_items(restarting_pods: list[dict[str, Any]]) -> list[Attentio
                 target=target,
                 count=count,
                 detail=detail,
-                route="/p/kubernetes",
+                route=f"/p/kubernetes?tab=pods&ns={quote(ns, safe='')}&q={quote(name, safe='')}",
             )
         )
     return items
@@ -555,7 +612,7 @@ def _argo_attention_items(attention_apps: list[dict[str, Any]]) -> list[Attentio
                 target=name,
                 count=out_of_sync_count if out_of_sync_count > 0 else None,
                 detail=f"{sync_status} / {health_status}",
-                route="/p/gitops_argocd",
+                route=f"/p/gitops_argocd?app={quote(name, safe='')}",
             )
         )
     return items
@@ -567,6 +624,7 @@ def _pve_attention_items(
 ) -> list[AttentionItem]:
     items: list[AttentionItem] = []
     for host in topology:
+        host_route = f"/p/proxmox?node={quote(host.host, safe='')}"
         if host.mem_ratio >= _PVE_PRESSURE_WARN:
             severity: Literal["warning", "danger"] = (
                 "danger" if host.mem_ratio >= _PVE_PRESSURE_DANGER else "warning"
@@ -580,7 +638,7 @@ def _pve_attention_items(
                     target=host.host,
                     count=None,
                     detail=f"{round(host.mem_ratio * 100, 1)}% memory",
-                    route="/p/proxmox",
+                    route=host_route,
                 )
             )
         for pool in storages_by_host.get(host.host, []):
@@ -604,10 +662,241 @@ def _pve_attention_items(
                         target=target,
                         count=None,
                         detail=f"{round(used_fraction * 100, 1)}% used",
-                        route="/p/proxmox",
+                        route=host_route,
                     )
                 )
     return items
+
+
+def _issue_attention_items(
+    raw_issues: object,
+    *,
+    source: Literal["docker_compose", "edge_health", "storage_backup"],
+    id_prefix: str,
+    route: str,
+    default_kind: str,
+) -> list[AttentionItem]:
+    if not isinstance(raw_issues, list):
+        return []
+    items: list[AttentionItem] = []
+    for idx, raw_issue in enumerate(raw_issues):
+        issue = _to_mapping(raw_issue)
+        if not issue:
+            continue
+        kind = str(issue.get("kind") or default_kind).strip() or default_kind
+        target = str(issue.get("target") or source).strip() or source
+        raw_id = str(issue.get("id") or "").strip() or f"{kind}-{target}-{idx}"
+        raw_sev = str(issue.get("severity") or "warning").lower()
+        severity: Literal["warning", "danger"] = (
+            "danger" if raw_sev in {"danger", "critical", "error"} else "warning"
+        )
+        detail = str(issue.get("detail") or kind).strip() or kind
+        items.append(
+            AttentionItem(
+                id=f"{id_prefix}:{raw_id}",
+                source=source,
+                severity=severity,
+                kind=kind,
+                target=target,
+                count=None,
+                detail=detail,
+                route=route,
+            )
+        )
+    return items
+
+
+def _is_unconfigured_payload(payload: Mapping[str, Any]) -> bool:
+    return "configured" in payload and not bool(payload.get("configured"))
+
+
+def _parse_docker_summary(
+    payload: Mapping[str, Any],
+) -> _OptionalSummaryResult[DockerOverviewSummary]:
+    read_only = bool(payload.get("read_only", True))
+    stacks_total = int(payload.get("stacks_total") or 0)
+    stacks_healthy = int(payload.get("stacks_healthy") or 0)
+    containers_total = int(payload.get("containers_total") or 0)
+    containers_running = int(payload.get("containers_running") or 0)
+    containers_unhealthy = int(payload.get("containers_unhealthy") or 0)
+    containers_exited = int(payload.get("containers_exited") or 0)
+    attention_items = _issue_attention_items(
+        payload.get("issues"),
+        source="docker_compose",
+        id_prefix="docker",
+        route="/p/docker_compose",
+        default_kind="stack_degraded",
+    )
+    is_degraded = bool(attention_items) or containers_unhealthy > 0 or stacks_healthy < stacks_total
+    status: Literal["healthy", "degraded"] = "degraded" if is_degraded else "healthy"
+    metrics = {
+        "stacks_total": stacks_total,
+        "stacks_healthy": stacks_healthy,
+        "containers_total": containers_total,
+        "containers_running": containers_running,
+        "containers_unhealthy": containers_unhealthy,
+        "containers_exited": containers_exited,
+    }
+    summary = DockerOverviewSummary(
+        configured=True,
+        read_only=read_only,
+        stacks_total=stacks_total,
+        stacks_healthy=stacks_healthy,
+        containers_total=containers_total,
+        containers_running=containers_running,
+        containers_unhealthy=containers_unhealthy,
+        containers_exited=containers_exited,
+    )
+    return _OptionalSummaryResult(
+        ProviderHealthSummary(
+            id="docker_compose",
+            status=status,
+            summary=(
+                f"{stacks_healthy}/{stacks_total} stacks, "
+                f"{containers_running}/{containers_total} running"
+            ),
+            metrics=metrics,
+        ),
+        summary,
+        attention_items,
+    )
+
+
+def _parse_edge_health_summary(
+    payload: Mapping[str, Any],
+) -> _OptionalSummaryResult[EdgeHealthOverviewSummary]:
+    targets_total = int(payload.get("targets_total") or 0)
+    targets_healthy = int(payload.get("targets_healthy") or 0)
+    targets_degraded = int(payload.get("targets_degraded") or 0)
+    targets_down = int(payload.get("targets_down") or 0)
+    certs_total = int(payload.get("certs_total") or 0)
+    certs_expiring_soon = int(payload.get("certs_expiring_soon") or 0)
+    certs_expired = int(payload.get("certs_expired") or 0)
+    dns_total = int(payload.get("dns_total") or 0)
+    dns_failing = int(payload.get("dns_failing") or 0)
+    raw_min_days = payload.get("min_cert_days_remaining")
+    min_cert_days = int(raw_min_days) if raw_min_days is not None else None
+    attention_items = _issue_attention_items(
+        payload.get("issues"),
+        source="edge_health",
+        id_prefix="edge",
+        route="/p/edge_health",
+        default_kind="http",
+    )
+    is_degraded = (
+        bool(attention_items)
+        or targets_degraded > 0
+        or targets_down > 0
+        or certs_expiring_soon > 0
+        or certs_expired > 0
+        or dns_failing > 0
+    )
+    status: Literal["healthy", "degraded"] = "degraded" if is_degraded else "healthy"
+    metrics: dict[str, int] = {
+        "targets_total": targets_total,
+        "targets_healthy": targets_healthy,
+        "targets_degraded": targets_degraded,
+        "targets_down": targets_down,
+        "certs_total": certs_total,
+        "certs_expiring_soon": certs_expiring_soon,
+        "certs_expired": certs_expired,
+        "dns_total": dns_total,
+        "dns_failing": dns_failing,
+    }
+    if min_cert_days is not None:
+        metrics["min_cert_days_remaining"] = min_cert_days
+    summary = EdgeHealthOverviewSummary(
+        configured=True,
+        targets_total=targets_total,
+        targets_healthy=targets_healthy,
+        targets_degraded=targets_degraded,
+        targets_down=targets_down,
+        certs_total=certs_total,
+        certs_expiring_soon=certs_expiring_soon,
+        certs_expired=certs_expired,
+        dns_total=dns_total,
+        dns_failing=dns_failing,
+        min_cert_days_remaining=min_cert_days,
+    )
+    return _OptionalSummaryResult(
+        ProviderHealthSummary(
+            id="edge_health",
+            status=status,
+            summary=(
+                f"{targets_healthy}/{targets_total} targets, {certs_total} certs, {dns_total} dns"
+            ),
+            metrics=metrics,
+        ),
+        summary,
+        attention_items,
+    )
+
+
+def _parse_storage_backup_summary(
+    payload: Mapping[str, Any],
+) -> _OptionalSummaryResult[StorageBackupOverviewSummary]:
+    mounts_total = int(payload.get("mounts_total") or 0)
+    mounts_healthy = int(payload.get("mounts_healthy") or 0)
+    mounts_unhealthy = int(payload.get("mounts_unhealthy") or 0)
+    pools_total = int(payload.get("pools_total") or 0)
+    pools_degraded = int(payload.get("pools_degraded") or 0)
+    backups_total = int(payload.get("backups_total") or 0)
+    backups_fresh = int(payload.get("backups_fresh") or 0)
+    backups_stale = int(payload.get("backups_stale") or 0)
+    backups_failed = int(payload.get("backups_failed") or 0)
+    attention_items = _issue_attention_items(
+        payload.get("issues"),
+        source="storage_backup",
+        id_prefix="storage",
+        route="/p/storage_backup",
+        default_kind="mount",
+    )
+    is_degraded = (
+        bool(attention_items)
+        or mounts_unhealthy > 0
+        or pools_degraded > 0
+        or backups_stale > 0
+        or backups_failed > 0
+    )
+    status: Literal["healthy", "degraded"] = "degraded" if is_degraded else "healthy"
+    metrics = {
+        "mounts_total": mounts_total,
+        "mounts_healthy": mounts_healthy,
+        "mounts_unhealthy": mounts_unhealthy,
+        "pools_total": pools_total,
+        "pools_degraded": pools_degraded,
+        "backups_total": backups_total,
+        "backups_fresh": backups_fresh,
+        "backups_stale": backups_stale,
+        "backups_failed": backups_failed,
+    }
+    summary = StorageBackupOverviewSummary(
+        configured=True,
+        mounts_total=mounts_total,
+        mounts_healthy=mounts_healthy,
+        mounts_unhealthy=mounts_unhealthy,
+        pools_total=pools_total,
+        pools_degraded=pools_degraded,
+        backups_total=backups_total,
+        backups_fresh=backups_fresh,
+        backups_stale=backups_stale,
+        backups_failed=backups_failed,
+    )
+    pools_healthy = max(pools_total - pools_degraded, 0)
+    return _OptionalSummaryResult(
+        ProviderHealthSummary(
+            id="storage_backup",
+            status=status,
+            summary=(
+                f"{mounts_healthy}/{mounts_total} mounts, "
+                f"{pools_healthy}/{pools_total} pools, "
+                f"{backups_fresh}/{backups_total} fresh"
+            ),
+            metrics=metrics,
+        ),
+        summary,
+        attention_items,
+    )
 
 
 def _build_attention_items(
@@ -615,12 +904,14 @@ def _build_attention_items(
     k8s_res: _KubernetesResult,
     obs_res: _AlertsResult,
     argo_res: _ArgoResult,
+    extra_items: list[AttentionItem] | None = None,
 ) -> list[AttentionItem]:
     items = [
         *_alert_attention_items(obs_res.active_alerts),
         *_pod_attention_items(k8s_res.restarting_pods),
         *_argo_attention_items(argo_res.attention_apps),
         *_pve_attention_items(pve_res.topology, pve_res.storages_by_host),
+        *(extra_items or []),
     ]
     items.sort(key=lambda item: 0 if item.severity == "danger" else 1)
     return items
@@ -662,12 +953,22 @@ class InfraOverviewService:
     async def get_snapshot(self) -> InfraSnapshotResponse:
         """Aggregate all optional providers concurrently with strict timeout isolation."""
 
-        pve_res, k8s_res, obs_res, argo_res, audit_res = await asyncio.gather(
-            self._collect_proxmox(),
-            self._collect_kubernetes(),
-            self._collect_observability(),
-            self._collect_argocd(),
-            self._collect_audit(),
+        (
+            (pve_res, k8s_res, obs_res, argo_res, audit_res),
+            (docker_res, edge_res, storage_res),
+        ) = await asyncio.gather(
+            asyncio.gather(
+                self._collect_proxmox(),
+                self._collect_kubernetes(),
+                self._collect_observability(),
+                self._collect_argocd(),
+                self._collect_audit(),
+            ),
+            asyncio.gather(
+                self._collect_docker(),
+                self._collect_edge_health(),
+                self._collect_storage_backup(),
+            ),
         )
         providers = [
             pve_res.provider,
@@ -676,9 +977,22 @@ class InfraOverviewService:
             argo_res.provider,
             audit_res.provider,
         ]
+        for optional_provider in (docker_res.provider, edge_res.provider, storage_res.provider):
+            if optional_provider is not None:
+                providers.append(optional_provider)
         topology = _attach_k8s_node_details(pve_res.topology, k8s_res.node_details)
         catalog = _resolve_catalog(self._catalog, k8s_res.workloads, pve_res.guests_by_vmid)
-        attention_items = _build_attention_items(pve_res, k8s_res, obs_res, argo_res)
+        attention_items = _build_attention_items(
+            pve_res,
+            k8s_res,
+            obs_res,
+            argo_res,
+            extra_items=[
+                *docker_res.attention_items,
+                *edge_res.attention_items,
+                *storage_res.attention_items,
+            ],
+        )
         return InfraSnapshotResponse(
             generated_at=datetime.now(UTC),
             providers=providers,
@@ -687,9 +1001,100 @@ class InfraOverviewService:
             kubernetes=k8s_res.summary,
             alerts=obs_res.alerts,
             argocd=argo_res.argocd,
+            docker=docker_res.summary,
+            edge_health=edge_res.summary,
+            storage_backup=storage_res.summary,
             recent_audit=audit_res.recent_audit,
             catalog=catalog,
             platform_links=list(self._platform_links),
+        )
+
+    async def _collect_optional_summary(
+        self,
+        *,
+        capability: str,
+        provider_id: str,
+        interface: RuntimeInterface[_SummaryProtoT],
+        unconfigured_factory: Callable[[Mapping[str, Any]], _SummaryT],
+        parser: Callable[[Mapping[str, Any]], _OptionalSummaryResult[_SummaryT]],
+    ) -> _OptionalSummaryResult[_SummaryT]:
+        provider, interface_err = self._try_resolve(capability, interface)
+        if interface_err:
+            return _OptionalSummaryResult(
+                ProviderHealthSummary(
+                    id=provider_id,
+                    status="degraded",
+                    summary="Interface error",
+                )
+            )
+        if provider is None:
+            return _OptionalSummaryResult(None)
+        try:
+            async with asyncio.timeout(self._settings.provider_timeout_seconds):
+                raw_payload = await provider.get_summary()
+        except TimeoutError:
+            return _OptionalSummaryResult(
+                ProviderHealthSummary(id=provider_id, status="degraded", summary="Timed out")
+            )
+        except Exception:
+            return _OptionalSummaryResult(
+                ProviderHealthSummary(
+                    id=provider_id,
+                    status="degraded",
+                    summary="Provider error",
+                )
+            )
+        if raw_payload is None:
+            return _OptionalSummaryResult(
+                ProviderHealthSummary(
+                    id=provider_id,
+                    status="unavailable",
+                    summary="Not configured",
+                ),
+                unconfigured_factory({}),
+            )
+        payload = _to_mapping(raw_payload)
+        if _is_unconfigured_payload(payload):
+            return _OptionalSummaryResult(
+                ProviderHealthSummary(
+                    id=provider_id,
+                    status="unavailable",
+                    summary="Not configured",
+                ),
+                unconfigured_factory(payload),
+            )
+        return parser(payload)
+
+    async def _collect_docker(self) -> _OptionalSummaryResult[DockerOverviewSummary]:
+        return await self._collect_optional_summary(
+            capability="docker.inventory",
+            provider_id="docker_compose",
+            interface=DockerInventoryProtocol,
+            unconfigured_factory=lambda payload: DockerOverviewSummary(
+                configured=False,
+                read_only=bool(payload.get("read_only", True)),
+            ),
+            parser=_parse_docker_summary,
+        )
+
+    async def _collect_edge_health(self) -> _OptionalSummaryResult[EdgeHealthOverviewSummary]:
+        return await self._collect_optional_summary(
+            capability="edge.health",
+            provider_id="edge_health",
+            interface=EdgeHealthProtocol,
+            unconfigured_factory=lambda _payload: EdgeHealthOverviewSummary(configured=False),
+            parser=_parse_edge_health_summary,
+        )
+
+    async def _collect_storage_backup(
+        self,
+    ) -> _OptionalSummaryResult[StorageBackupOverviewSummary]:
+        return await self._collect_optional_summary(
+            capability="storage.backup",
+            provider_id="storage_backup",
+            interface=StorageBackupProtocol,
+            unconfigured_factory=lambda _payload: StorageBackupOverviewSummary(configured=False),
+            parser=_parse_storage_backup_summary,
         )
 
     async def _fetch_proxmox_storages(
@@ -732,7 +1137,7 @@ class InfraOverviewService:
                     provider.list_all_guests(),
                 )
                 overview = _to_mapping(overview_raw)
-                if overview.get("configured") is False:
+                if _is_unconfigured_payload(overview):
                     return _ProxmoxResult(
                         ProviderHealthSummary(
                             id="proxmox",
@@ -855,7 +1260,7 @@ class InfraOverviewService:
             )
 
         summary_map = _to_mapping(summary_raw)
-        if summary_map.get("configured") is False:
+        if _is_unconfigured_payload(summary_map):
             return _KubernetesResult(
                 ProviderHealthSummary(
                     id="kubernetes",
@@ -983,7 +1388,7 @@ class InfraOverviewService:
                 AlertsOverviewSummary(),
             )
         counts = _to_mapping(counts_raw)
-        if counts.get("configured") is False:
+        if _is_unconfigured_payload(counts):
             return _AlertsResult(
                 ProviderHealthSummary(
                     id="observability",
@@ -1063,7 +1468,7 @@ class InfraOverviewService:
                 ArgoCdOverviewSummary(),
             )
         payload = _to_mapping(raw_payload)
-        if payload.get("configured") is False:
+        if _is_unconfigured_payload(payload):
             return _ArgoResult(
                 ProviderHealthSummary(
                     id="gitops_argocd",

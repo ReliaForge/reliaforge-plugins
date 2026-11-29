@@ -136,6 +136,56 @@ class ArgoCdOverviewSummary(BaseModel):
     degraded: int = 0
 
 
+class DockerOverviewSummary(BaseModel):
+    """Compact Docker Compose stacks and containers summary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    configured: bool = False
+    read_only: bool = True
+    stacks_total: int = 0
+    stacks_healthy: int = 0
+    containers_total: int = 0
+    containers_running: int = 0
+    containers_unhealthy: int = 0
+    containers_exited: int = 0
+
+
+class EdgeHealthOverviewSummary(BaseModel):
+    """Compact edge endpoint, TLS certificate, and DNS health summary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    configured: bool = False
+    targets_total: int = 0
+    targets_healthy: int = 0
+    targets_degraded: int = 0
+    targets_down: int = 0
+    certs_total: int = 0
+    certs_expiring_soon: int = 0
+    certs_expired: int = 0
+    dns_total: int = 0
+    dns_failing: int = 0
+    min_cert_days_remaining: int | None = None
+
+
+class StorageBackupOverviewSummary(BaseModel):
+    """Compact storage mount, pool, and backup SLA summary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    configured: bool = False
+    mounts_total: int = 0
+    mounts_healthy: int = 0
+    mounts_unhealthy: int = 0
+    pools_total: int = 0
+    pools_degraded: int = 0
+    backups_total: int = 0
+    backups_fresh: int = 0
+    backups_stale: int = 0
+    backups_failed: int = 0
+
+
 class RecentAuditItem(BaseModel):
     """Normalized recent audit entry matching ops_audit public JSON shape."""
 
@@ -174,7 +224,15 @@ class AttentionItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str
-    source: Literal["observability", "kubernetes", "gitops_argocd", "proxmox"]
+    source: Literal[
+        "observability",
+        "kubernetes",
+        "gitops_argocd",
+        "proxmox",
+        "docker_compose",
+        "edge_health",
+        "storage_backup",
+    ]
     severity: Literal["warning", "danger"]
     kind: str
     target: str
@@ -195,6 +253,9 @@ class InfraSnapshotResponse(BaseModel):
     kubernetes: KubernetesOverviewSummary
     alerts: AlertsOverviewSummary
     argocd: ArgoCdOverviewSummary
+    docker: DockerOverviewSummary | None = None
+    edge_health: EdgeHealthOverviewSummary | None = None
+    storage_backup: StorageBackupOverviewSummary | None = None
     recent_audit: list[RecentAuditItem]
     catalog: list[CatalogEntryView]
     platform_links: list[DeepLink]

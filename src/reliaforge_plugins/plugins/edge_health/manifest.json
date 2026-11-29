@@ -1,0 +1,31 @@
+{
+  "id": "edge_health",
+  "name": "Edge Health",
+  "version": "1.0.0",
+  "description": "Edge HTTP/TCP endpoint probes, TLS certificate expiry, and DNS verification.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [
+    {
+      "id": "ops_audit",
+      "version": "^1.0.0",
+      "optional": true
+    }
+  ],
+  "capabilities": ["edge.health"],
+  "frontend": {
+    "category": "Observability",
+    "ui_mode": "esm",
+    "nav": [
+      {
+        "label": "Edge Health",
+        "label_zh": "边缘健康",
+        "path": "",
+        "icon": "globe",
+        "order": 55,
+        "section": "workspace"
+      }
+    ],
+    "provides_themes": []
+  }
+}

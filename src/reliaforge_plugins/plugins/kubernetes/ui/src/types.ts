@@ -1,8 +1,17 @@
-import type { ActionRiskLevel } from "@reliaforge/plugin-sdk"
+import type { ActionRiskLevel, TargetSwitcherItem } from "@reliaforge/plugin-sdk"
 
 export interface DeepLink {
   label: string
   href: string
+}
+
+export interface K8sTarget extends TargetSwitcherItem {
+  is_default?: boolean
+}
+
+export interface K8sTargetsResponse {
+  default_target: string | null
+  targets: K8sTarget[]
 }
 
 export interface K8sNode {
@@ -10,11 +19,23 @@ export interface K8sNode {
   ready: boolean
   version: string
   roles: string[]
-  internal_ip: string
+  internal_ip: string | null
   cpu_usage_cores: number | null
   cpu_capacity_cores: number
   mem_usage_bytes: number | null
   mem_capacity_bytes: number
+}
+
+export interface K8sNodeDetail extends K8sNode {
+  unschedulable: boolean
+  pod_count: number
+  taints: string[]
+  conditions: string[]
+  allowed_actions: string[]
+}
+
+export interface K8sNodesResponse {
+  nodes: K8sNodeDetail[]
 }
 
 export interface K8sSummaryResponse {
@@ -71,13 +92,16 @@ export interface K8sPod {
   phase: string
   ready: string
   restarts: number
-  node_name: string
-  pod_ip: string
+  node_name: string | null
+  pod_ip: string | null
   containers: string[]
   exec_allowed: boolean
   delete_allowed: boolean
   created_at: string
   last_terminated_at?: string | null
+  last_exit_code?: number | null
+  last_termination_reason?: string | null
+  has_previous_logs?: boolean
   waiting_reason?: string | null
 }
 
@@ -85,11 +109,43 @@ export interface K8sPodsResponse {
   pods: K8sPod[]
 }
 
+export interface K8sContainerLastState {
+  reason: string | null
+  exit_code: number | null
+  signal: number | null
+  finished_at: string | null
+  message: string | null
+}
+
+export interface K8sContainerDiagnostic {
+  name: string
+  ready: boolean
+  restart_count: number
+  state: "running" | "waiting" | "terminated" | "unknown" | string
+  waiting_reason: string | null
+  waiting_message: string | null
+  terminated_state?: K8sContainerLastState | null
+  last_state: K8sContainerLastState | null
+  has_previous_logs: boolean
+}
+
+export interface K8sPodDiagnosticsResponse {
+  namespace: string
+  pod: string
+  phase: string
+  node_name: string | null
+  restart_count: number
+  has_previous_logs: boolean
+  containers: K8sContainerDiagnostic[]
+  probe_events: K8sEvent[]
+  recent_events: K8sEvent[]
+}
+
 export interface K8sService {
   namespace: string
   name: string
   type: string
-  cluster_ip: string
+  cluster_ip: string | null
   ports: string[]
 }
 
@@ -99,13 +155,14 @@ export interface K8sHttpRoute {
   hostnames: string[]
   gateways: string[]
   accepted: boolean
+  backend_refs?: string[]
 }
 
 export interface K8sCertificate {
   namespace: string
   name: string
   ready: boolean
-  not_after: string
+  not_after: string | null
 }
 
 export interface K8sNetworkResponse {
@@ -120,8 +177,14 @@ export interface K8sPvc {
   namespace: string
   name: string
   phase: string
-  capacity: string
-  storage_class: string
+  capacity: string | null
+  storage_class: string | null
+  capacity_bytes?: number | null
+  used_bytes?: number | null
+  used_percent?: number | null
+  shared_fs?: boolean
+  requested_bytes?: number | null
+  fs_capacity_bytes?: number | null
 }
 
 export interface K8sStorageResponse {
@@ -155,6 +218,21 @@ export interface K8sPodLogsResponse {
   pod: string
   container: string
   lines: string[]
+}
+
+export interface K8sAggregatedLogLine {
+  pod: string
+  source: string
+  container: string
+  line: string
+}
+
+export interface K8sWorkloadLogsResponse {
+  kind: string
+  namespace: string
+  name: string
+  pods: string[]
+  lines: K8sAggregatedLogLine[]
 }
 
 export interface ActionPreviewResponse {

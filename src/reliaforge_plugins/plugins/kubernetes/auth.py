@@ -270,16 +270,17 @@ def load_kube_auth(settings: KubernetesSettings) -> KubeAuthMaterial | None:
     if settings.kubeconfig_path is not None:
         return _load_from_kubeconfig(settings, settings.kubeconfig_path)
 
-    sa_token = settings.service_account_dir / "token"
-    if sa_token.is_file():
-        sa_ca = settings.service_account_dir / "ca.crt"
-        ca_file = settings.ca_bundle_path or (sa_ca if sa_ca.is_file() else None)
-        return KubeAuthMaterial(
-            server_url=_in_cluster_server_url(settings),
-            verify_tls=settings.verify_tls,
-            token_file=sa_token,
-            ca_file=ca_file,
-        )
+    if settings.service_account_dir is not None:
+        sa_token = settings.service_account_dir / "token"
+        if sa_token.is_file():
+            sa_ca = settings.service_account_dir / "ca.crt"
+            ca_file = settings.ca_bundle_path or (sa_ca if sa_ca.is_file() else None)
+            return KubeAuthMaterial(
+                server_url=_in_cluster_server_url(settings),
+                verify_tls=settings.verify_tls,
+                token_file=sa_token,
+                ca_file=ca_file,
+            )
 
     if settings.api_url.strip():
         return KubeAuthMaterial(

@@ -12,7 +12,15 @@ from reliaforge_plugins._shared.intents import RiskLevel
 
 GuestKind = Literal["qemu", "lxc"]
 RrdTimeframe = Literal["hour", "day", "week"]
-ProxmoxActionId = Literal["start", "shutdown", "reboot", "stop"]
+ProxmoxActionId = Literal[
+    "start",
+    "shutdown",
+    "reboot",
+    "stop",
+    "create_snapshot",
+    "rollback_snapshot",
+    "delete_snapshot",
+]
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,8 @@ class ProxmoxGuestItem(BaseModel):
     allowed_actions: list[str]
     terminal_available: bool
     console_url: str | None
+    ip_addresses: list[str] = Field(default_factory=list)
+    primary_ip: str | None = None
 
 
 class ProxmoxClusterGuest(ProxmoxGuestItem):
@@ -111,6 +121,7 @@ class ProxmoxStorageItem(BaseModel):
     total_bytes: int
     avail_bytes: int
     used_fraction: float
+    content: list[str] = Field(default_factory=list)
 
 
 class ProxmoxStorageResponse(BaseModel):
@@ -203,6 +214,146 @@ class ProxmoxActionPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     action: ProxmoxActionId
+    snapname: str | None = None
+    description: str | None = None
+    include_ram: bool = False
+
+
+class ProxmoxSnapshotItem(BaseModel):
+    """Single VM or LXC snapshot entry in GET /nodes/{node}/{kind}/{vmid}/snapshots."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    description: str = ""
+    snaptime: int | None = None
+    vmstate: bool = False
+    parent: str | None = None
+    is_current: bool = False
+
+
+class ProxmoxSnapshotsResponse(BaseModel):
+    """Response envelope for GET /nodes/{node}/{kind}/{vmid}/snapshots."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node: str
+    kind: GuestKind
+    vmid: int
+    snapshots: list[ProxmoxSnapshotItem]
+
+
+class ProxmoxBackupJobItem(BaseModel):
+    """Recent vzdump/PBS backup job entry in GET /nodes/{node}/backups."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    upid: str
+    vmid: str | None = None
+    guest_name: str | None = None
+    status: str
+    state: Literal["running", "stopped"]
+    starttime: int
+    endtime: int | None = None
+    duration_seconds: int | None = None
+    size_bytes: int | None = None
+    storage: str | None = None
+    volid: str | None = None
+    ok: bool
+
+
+class ProxmoxBackupsResponse(BaseModel):
+    """Response envelope for GET /nodes/{node}/backups."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node: str
+    stale_threshold_hours: int
+    last_success_timestamp: int | None = None
+    age_hours: float | None = None
+    stale: bool
+    total_recent: int
+    failed_recent: int
+    jobs: list[ProxmoxBackupJobItem]
+
+
+class ProxmoxDiskItem(BaseModel):
+    """Physical disk SMART and hardware health entry in GET /nodes/{node}/disks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    devpath: str
+    model: str = ""
+    serial: str = ""
+    size_bytes: int
+    disk_type: str
+    health: str
+    wearout: int | None = None
+    temperature_c: int | None = None
+    used: str = ""
+
+
+class ProxmoxZfsPoolItem(BaseModel):
+    """ZFS pool health summary in GET /nodes/{node}/disks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    health: str
+    size_bytes: int
+    alloc_bytes: int
+    free_bytes: int
+    frag_percent: float | None = None
+    degraded: bool
+
+
+class ProxmoxDisksResponse(BaseModel):
+    """Response envelope for GET /nodes/{node}/disks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node: str
+    disks: list[ProxmoxDiskItem]
+    zfs_pools: list[ProxmoxZfsPoolItem]
+    has_warnings: bool
+
+
+class ProxmoxAgentInterface(BaseModel):
+    """Network interface entry reported by QEMU Guest Agent."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    mac_address: str = ""
+    ip_addresses: list[str] = Field(default_factory=list)
+
+
+class ProxmoxAgentFilesystem(BaseModel):
+    """Filesystem usage entry reported by QEMU Guest Agent."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    mountpoint: str
+    fs_type: str
+    used_bytes: int
+    total_bytes: int
+    used_fraction: float
+
+
+class ProxmoxGuestAgentResponse(BaseModel):
+    """Response envelope for GET /nodes/{node}/qemu/{vmid}/agent-info."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node: str
+    vmid: int
+    agent_running: bool
+    available: bool = True
+    reason: str | None = None
+    ip_addresses: list[str]
+    interfaces: list[ProxmoxAgentInterface]
+    filesystems: list[ProxmoxAgentFilesystem]
 
 
 class ProxmoxActionPreviewResponse(BaseModel):

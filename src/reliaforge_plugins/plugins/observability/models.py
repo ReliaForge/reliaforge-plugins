@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from reliaforge_plugins._shared.intents import RiskLevel
 
+from .log_enrich import LogVolumeBucket
+
 
 class DeepLink(BaseModel):
     """External observability console deep link matching frozen contract."""
@@ -36,6 +38,10 @@ class ObservabilityStatusResponse(BaseModel):
     prometheus: BackendStatus
     loki: BackendStatus
     alertmanager: BackendStatus
+    tempo: BackendStatus
+    hubble: BackendStatus = Field(
+        default_factory=lambda: BackendStatus(configured=False, healthy=False)
+    )
     links: list[DeepLink]
 
 
@@ -64,6 +70,8 @@ class LokiLogEntry(BaseModel):
     timestamp: str
     line: str
     labels: dict[str, str]
+    level: str | None = None
+    trace_id: str | None = None
 
 
 class LogQueryResponse(BaseModel):
@@ -73,6 +81,7 @@ class LogQueryResponse(BaseModel):
 
     query: str
     entries: list[LokiLogEntry]
+    volume_buckets: list[LogVolumeBucket] = Field(default_factory=list)
 
 
 class MetricSeriesPoint(BaseModel):
@@ -147,6 +156,8 @@ class AlertItem(BaseModel):
     starts_at: str
     labels: dict[str, str]
     is_meta: bool = False
+    silenced_by: list[str] = Field(default_factory=list)
+    inhibited_by: list[str] = Field(default_factory=list)
 
 
 class SilenceItem(BaseModel):
@@ -172,6 +183,7 @@ class AlertsResponse(BaseModel):
     read_only: bool
     firing_count: int = 0
     silenced_count: int = 0
+    inhibited_count: int = 0
     meta_count: int = 0
     alerts: list[AlertItem]
     silences: list[SilenceItem]
@@ -228,3 +240,138 @@ class ObsActionExecuteResponse(BaseModel):
     status: Literal["succeeded", "failed", "blocked"]
     message: str
     details: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+DiagnosticQueryId = Literal[
+    "cpu_throttling",
+    "mem_working_set",
+    "disk_io_latency",
+    "network_errors",
+]
+DiagnosticTimeRange = Literal["15m", "1h", "6h", "24h"]
+ProviderCorrelationStatus = Literal["ok", "unavailable", "error"]
+
+
+class CorrelatedKubeEvent(BaseModel):
+    """Kubernetes warning/probe event matched during alert triage."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: str = "Warning"
+    reason: str = ""
+    message: str = ""
+    involved_object: str = ""
+    count: int = 1
+    last_seen: str = ""
+
+
+class CorrelatedKubeContext(BaseModel):
+    """Correlated Kubernetes Pod status and warning events for an alert."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    namespace: str
+    pod: str
+    phase: str
+    ready: str
+    restarts: int = 0
+    waiting_reason: str | None = None
+    last_terminated_at: str | None = None
+    node_name: str | None = None
+    warning_events: list[CorrelatedKubeEvent] = Field(default_factory=list)
+    route: str = "/p/kubernetes"
+
+
+class CorrelatedArgoContext(BaseModel):
+    """Correlated Argo CD application status for an alert."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    project: str = ""
+    namespace: str = ""
+    sync_status: str
+    health_status: str
+    revision: str = ""
+    self_heal: bool = False
+    out_of_sync_count: int = 0
+    route: str = "/p/gitops_argocd"
+
+
+class CorrelatedProxmoxGuest(BaseModel):
+    """Matched Proxmox VM/LXC guest summary for an alert."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    vmid: int
+    kind: str
+    name: str
+    status: str
+    node: str
+    cpu_ratio: float | None = None
+    mem_ratio: float | None = None
+
+
+class CorrelatedProxmoxContext(BaseModel):
+    """Correlated Proxmox host load and optional guest summary for an alert."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    host: str
+    status: str
+    cpu_ratio: float
+    mem_ratio: float
+    guest: CorrelatedProxmoxGuest | None = None
+    route: str = "/p/proxmox"
+
+
+class AlertCorrelationResponse(BaseModel):
+    """Resilient cross-plugin alert correlation context."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    alertname: str | None = None
+    fingerprint: str | None = None
+    kubernetes: CorrelatedKubeContext | None = None
+    argocd: CorrelatedArgoContext | None = None
+    proxmox: CorrelatedProxmoxContext | None = None
+    provider_statuses: dict[str, ProviderCorrelationStatus] = Field(default_factory=dict)
+
+
+class DiagnosticQueryOption(BaseModel):
+    """Static curated diagnostic PromQL template descriptor."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: DiagnosticQueryId
+    label: str
+    label_zh: str
+    description: str
+    description_zh: str
+    unit: str
+
+
+class DiagnosticMetricResult(BaseModel):
+    """Evaluated curated diagnostic PromQL series and summary value."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: DiagnosticQueryId
+    label: str
+    label_zh: str
+    unit: str
+    current_value: str
+    tone: Literal["healthy", "warning", "danger", "neutral"]
+    series: list[MetricSeriesPoint]
+    promql_preview: str
+
+
+class DiagnosticMetricsResponse(BaseModel):
+    """Curated diagnostic PromQL selector response."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    configured: bool
+    range: str
+    available_queries: list[DiagnosticQueryOption]
+    selected: DiagnosticMetricResult | None = None

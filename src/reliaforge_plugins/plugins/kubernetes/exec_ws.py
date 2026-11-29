@@ -235,6 +235,7 @@ async def _pump_browser_to_k8s(
             sessions.touch(session_id)
             if isinstance(decoded, TerminalBinaryFrame):
                 await k8s_ws.send(b"\x00" + decoded.data)
+                sessions.record_bytes(session_id, bytes_in=len(decoded.data))
             elif isinstance(decoded, TerminalControlFrame):
                 await _send_control_to_k8s(websocket, k8s_ws, decoded.message)
     except TerminalProtocolError as exc:
@@ -264,6 +265,7 @@ async def _pump_k8s_to_browser(
                 if payload:
                     sessions.touch(session_id)
                     await websocket.send_bytes(payload)
+                    sessions.record_bytes(session_id, bytes_out=len(payload))
             elif channel == 3:
                 exit_code = parse_k8s_status_exit_code(payload)
                 await websocket.send_text(encode_exit(exit_code))
@@ -296,6 +298,80 @@ async def _idle_watchdog(
         raise
     finally:
         _cancel_siblings(tasks)
+
+
+async def _record_session_closed(
+    recorder: AuditRecorderProtocol,
+    *,
+    actor: str,
+    target: str,
+    safe_ns: str,
+    safe_pod: str,
+    safe_container: str | None,
+    resolved_shell: str,
+    target_id: str,
+    sessions: SessionRegistry,
+    session_id: str,
+) -> None:
+    stats = sessions.stats(session_id)
+    duration = stats.duration_seconds if stats is not None else 0.0
+    bytes_in = stats.bytes_in if stats is not None else 0
+    bytes_out = stats.bytes_out if stats is not None else 0
+    with contextlib.suppress(Exception):
+        await recorder.record(
+            AuditRecordInput(
+                plugin_id="kubernetes",
+                actor=actor,
+                action="pod.exec",
+                target=target,
+                risk=RiskLevel.SENSITIVE,
+                outcome="closed",
+                reason=(
+                    f"Closed pod exec session on {target} "
+                    f"(duration {duration:.1f}s, {bytes_in}B in, {bytes_out}B out)"
+                ),
+                metadata={
+                    "namespace": safe_ns,
+                    "pod": safe_pod,
+                    "container": safe_container or "",
+                    "shell": resolved_shell,
+                    "target_id": target_id,
+                    "duration_seconds": duration,
+                    "bytes_in": bytes_in,
+                    "bytes_out": bytes_out,
+                },
+            )
+        )
+
+
+async def _relay_exec_tasks(
+    *,
+    websocket: WebSocket,
+    k8s_ws: Any,
+    sessions: SessionRegistry,
+    session_id: str,
+    idle_check_interval: float,
+) -> None:
+    tasks: list[asyncio.Task[None]] = []
+    async with asyncio.TaskGroup() as tg:
+        tasks.append(
+            tg.create_task(_pump_browser_to_k8s(websocket, k8s_ws, sessions, session_id, tasks))
+        )
+        tasks.append(
+            tg.create_task(_pump_k8s_to_browser(websocket, k8s_ws, sessions, session_id, tasks))
+        )
+        tasks.append(
+            tg.create_task(
+                _idle_watchdog(
+                    websocket,
+                    sessions,
+                    session_id,
+                    tasks,
+                    idle_check_interval=idle_check_interval,
+                )
+            )
+        )
+    await _safe_close_browser(websocket, code=1000, reason="Session ended")
 
 
 async def handle_pod_exec(
@@ -344,6 +420,7 @@ async def handle_pod_exec(
                             "pod": safe_pod,
                             "container": safe_container or "",
                             "shell": resolved_shell,
+                            "target_id": service.target_id,
                         },
                     )
                 )
@@ -364,54 +441,31 @@ async def handle_pod_exec(
                 )
                 if k8s_ws is None:
                     return
-                tasks: list[asyncio.Task[None]] = []
-                async with asyncio.TaskGroup() as tg:
-                    tasks.append(
-                        tg.create_task(
-                            _pump_browser_to_k8s(websocket, k8s_ws, sessions, session_id, tasks)
-                        )
-                    )
-                    tasks.append(
-                        tg.create_task(
-                            _pump_k8s_to_browser(websocket, k8s_ws, sessions, session_id, tasks)
-                        )
-                    )
-                    tasks.append(
-                        tg.create_task(
-                            _idle_watchdog(
-                                websocket,
-                                sessions,
-                                session_id,
-                                tasks,
-                                idle_check_interval=idle_check_interval,
-                            )
-                        )
-                    )
-                await _safe_close_browser(websocket, code=1000, reason="Session ended")
+                await _relay_exec_tasks(
+                    websocket=websocket,
+                    k8s_ws=k8s_ws,
+                    sessions=sessions,
+                    session_id=session_id,
+                    idle_check_interval=idle_check_interval,
+                )
             finally:
                 try:
                     if k8s_ws is not None:
                         with contextlib.suppress(Exception):
                             await k8s_ws.close()
                 finally:
-                    with contextlib.suppress(Exception):
-                        await recorder.record(
-                            AuditRecordInput(
-                                plugin_id="kubernetes",
-                                actor=actor,
-                                action="pod.exec",
-                                target=target,
-                                risk=RiskLevel.SENSITIVE,
-                                outcome="closed",
-                                reason=f"Closed pod exec session on {target}",
-                                metadata={
-                                    "namespace": safe_ns,
-                                    "pod": safe_pod,
-                                    "container": safe_container or "",
-                                    "shell": resolved_shell,
-                                },
-                            )
-                        )
+                    await _record_session_closed(
+                        recorder,
+                        actor=actor,
+                        target=target,
+                        safe_ns=safe_ns,
+                        safe_pod=safe_pod,
+                        safe_container=safe_container,
+                        resolved_shell=resolved_shell,
+                        target_id=service.target_id,
+                        sessions=sessions,
+                        session_id=session_id,
+                    )
     except SessionCapacityError:
         await websocket.send_text(encode_error("session_capacity_exceeded"))
         await _safe_close_browser(websocket, code=1013, reason="Session capacity reached")

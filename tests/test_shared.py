@@ -10,13 +10,23 @@ import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Annotated, Any, cast
 
 import httpx
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, WebSocket
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketException,
+)
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ValidationError
+from reliaforge.auth import ManagementPrincipal
 from reliaforge.events import EventBus
 from reliaforge.plugins.context import PluginContext
 from reliaforge.plugins.contract import PluginState
@@ -28,7 +38,18 @@ from reliaforge_plugins._shared.audit import (
     AuditRecorderProtocol,
     AuditRecordInput,
 )
-from reliaforge_plugins._shared.guards import require_audit_recorder, require_running
+from reliaforge_plugins._shared.guards import (
+    ROLE_RANK,
+    RoleName,
+    enforce_minimum_role,
+    has_minimum_role,
+    require_admin,
+    require_audit_recorder,
+    require_minimum_role,
+    require_operator,
+    require_running,
+    resolve_principal_role,
+)
 from reliaforge_plugins._shared.http import BoundedClient, build_async_client
 from reliaforge_plugins._shared.intents import (
     IntentExpiredError,
@@ -44,8 +65,18 @@ from reliaforge_plugins._shared.models import (
     ActionPreviewResponse,
     DeepLink,
 )
-from reliaforge_plugins._shared.sessions import SessionCapacityError, SessionRegistry
+from reliaforge_plugins._shared.sessions import (
+    SessionCapacityError,
+    SessionRegistry,
+    SessionStats,
+)
 from reliaforge_plugins._shared.sse import format_sse_event, sse_response
+from reliaforge_plugins._shared.targets import (
+    TargetInfo,
+    TargetNotFoundError,
+    TargetRegistry,
+    parse_targets_json,
+)
 from reliaforge_plugins._shared.terminal import (
     PingControlMessage,
     ResizeControlMessage,
@@ -647,3 +678,327 @@ def test_open_source_hygiene_scanner_and_clean_repo(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert scan_repository(safe_dir) == []
+
+
+class _RolePrincipal(ManagementPrincipal):
+    role: RoleName = "admin"
+
+
+def test_rbac_role_resolution_and_enforcement() -> None:
+    assert ROLE_RANK == {"viewer": 0, "operator": 1, "admin": 2}
+
+    legacy = ManagementPrincipal(identity="legacy@example.com", source="proxy")
+    none_role = SimpleNamespace(identity="none@example.com", role=None)
+    viewer = SimpleNamespace(identity="v@example.com", role="viewer")
+    operator = SimpleNamespace(identity="o@example.com", role="operator")
+    admin = SimpleNamespace(identity="a@example.com", role="admin")
+    unknown_str = SimpleNamespace(identity="u@example.com", role="superuser")
+    non_str = SimpleNamespace(identity="n@example.com", role=42)
+
+    assert resolve_principal_role(legacy) == "admin"
+    assert resolve_principal_role(none_role) == "admin"
+    assert resolve_principal_role(viewer) == "viewer"
+    assert resolve_principal_role(operator) == "operator"
+    assert resolve_principal_role(admin) == "admin"
+    assert resolve_principal_role(unknown_str) == "viewer"
+    assert resolve_principal_role(non_str) == "viewer"
+    assert resolve_principal_role(None) == "viewer"
+
+    expected_matrix: list[tuple[object, RoleName, bool]] = [
+        (viewer, "viewer", True),
+        (viewer, "operator", False),
+        (viewer, "admin", False),
+        (operator, "viewer", True),
+        (operator, "operator", True),
+        (operator, "admin", False),
+        (admin, "admin", True),
+        (legacy, "admin", True),
+        (unknown_str, "viewer", True),
+        (unknown_str, "operator", False),
+    ]
+    for principal, min_role, allowed in expected_matrix:
+        assert has_minimum_role(principal, min_role) is allowed
+
+    enforce_minimum_role(operator, "operator")
+    with pytest.raises(HTTPException) as http_exc:
+        enforce_minimum_role(viewer, "operator")
+    assert http_exc.value.status_code == 403
+    assert http_exc.value.detail == "Requires operator role"
+
+    with pytest.raises(WebSocketException) as ws_exc:
+        enforce_minimum_role(operator, "admin", is_websocket=True)
+    assert ws_exc.value.code == 1008
+    assert ws_exc.value.reason == "Requires admin role"
+
+
+_REQUIRE_VIEWER = require_minimum_role("viewer")
+
+
+def _make_test_principal(mode: str) -> ManagementPrincipal:
+    if mode == "legacy":
+        return ManagementPrincipal(
+            identity="legacy@example.com",
+            source="proxy",
+        )
+    if mode in {"viewer", "operator", "admin"}:
+        return _RolePrincipal(
+            identity=f"{mode}@example.com",
+            source="proxy",
+            role=cast(RoleName, mode),
+        )
+    return ManagementPrincipal.model_construct(
+        identity=f"{mode}@example.com",
+        source="proxy",
+        role=cast(Any, mode),
+    )
+
+
+def _build_rbac_test_app() -> Any:
+    app = FastAPI()
+
+    @app.get("/viewer")
+    async def viewer_route(
+        principal: Annotated[ManagementPrincipal, Depends(_REQUIRE_VIEWER)],
+    ) -> dict[str, str]:
+        return {"identity": principal.identity}
+
+    @app.post("/operate")
+    async def operate_route(
+        principal: Annotated[ManagementPrincipal, Depends(require_operator)],
+    ) -> dict[str, str]:
+        return {"identity": principal.identity}
+
+    @app.post("/admin")
+    async def admin_route(
+        principal: Annotated[ManagementPrincipal, Depends(require_admin)],
+    ) -> dict[str, str]:
+        return {"identity": principal.identity}
+
+    @app.websocket("/ws-op")
+    async def ws_op(
+        websocket: WebSocket,
+        _: Annotated[ManagementPrincipal, Depends(require_operator)],
+    ) -> None:
+        await websocket.accept()
+        await websocket.send_text("op-ok")
+        await websocket.close()
+
+    @app.websocket("/ws-admin")
+    async def ws_admin(
+        websocket: WebSocket,
+        _: Annotated[ManagementPrincipal, Depends(require_admin)],
+    ) -> None:
+        await websocket.accept()
+        await websocket.send_text("admin-ok")
+        await websocket.close()
+
+    async def middleware(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            headers = dict(scope.get("headers", ()))
+            mode = headers.get(b"x-test-principal", b"").decode()
+            state = scope.setdefault("state", {})
+            if mode:
+                state["management_principal"] = _make_test_principal(mode)
+        await app(scope, receive, send)
+
+    return middleware
+
+
+def test_rbac_fastapi_dependencies_http_and_websocket() -> None:
+    wrapped_app = _build_rbac_test_app()
+
+    def _ws_denied(client: TestClient, path: str, role: str) -> int:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(path, headers={"x-test-principal": role}):
+                pass
+        return exc_info.value.code
+
+    with TestClient(wrapped_app) as client:
+        assert client.get("/viewer").status_code == 401
+        assert _ws_denied(client, "/ws-op", "") == 1008
+
+        assert client.get("/viewer", headers={"x-test-principal": "viewer"}).status_code == 200
+        assert client.post("/operate", headers={"x-test-principal": "viewer"}).status_code == 403
+        assert client.post("/admin", headers={"x-test-principal": "viewer"}).status_code == 403
+        assert _ws_denied(client, "/ws-op", "viewer") == 1008
+        assert _ws_denied(client, "/ws-admin", "viewer") == 1008
+
+        assert client.post("/operate", headers={"x-test-principal": "unknown"}).status_code == 403
+
+        assert client.post("/operate", headers={"x-test-principal": "operator"}).status_code == 200
+        assert client.post("/admin", headers={"x-test-principal": "operator"}).status_code == 403
+        with client.websocket_connect("/ws-op", headers={"x-test-principal": "operator"}) as ws:
+            assert ws.receive_text() == "op-ok"
+        assert _ws_denied(client, "/ws-admin", "operator") == 1008
+
+        for role in ("admin", "legacy"):
+            assert client.post("/operate", headers={"x-test-principal": role}).status_code == 200
+            assert client.post("/admin", headers={"x-test-principal": role}).status_code == 200
+            with client.websocket_connect("/ws-admin", headers={"x-test-principal": role}) as ws:
+                assert ws.receive_text() == "admin-ok"
+
+
+class _TargetItem(BaseModel):
+    id: str
+    endpoint: str
+
+
+class _TargetNoId(BaseModel):
+    endpoint: str
+
+
+def test_target_registry_defaults_resolution_and_status() -> None:
+    registry: TargetRegistry[str] = TargetRegistry()
+    assert registry.default_id is None
+    assert len(registry) == 0
+    assert registry.ids() == []
+    assert registry.items() == []
+    assert registry.list_targets() == []
+    assert "prod-eu" not in registry
+    assert 123 not in registry
+
+    with pytest.raises(TargetNotFoundError):
+        registry.resolve()
+    with pytest.raises(TargetNotFoundError):
+        registry.get("prod-eu")
+    with pytest.raises(TargetNotFoundError):
+        registry.set_status("prod-eu", "offline")
+
+    first = registry.register("prod-eu", "client-eu", meta="eu-west")
+    assert first == TargetInfo(
+        id="prod-eu",
+        label="prod-eu",
+        status="healthy",
+        meta="eu-west",
+        is_default=True,
+    )
+    second = registry.register("us_east.1", "client-us", label="US East")
+    assert second.is_default is False
+    assert registry.default_id == "prod-eu"
+
+    third = registry.register("staging", "client-stg", is_default=True, status="degraded")
+    assert third.is_default is True
+    assert registry.default_id == "staging"
+    assert len(registry) == 3
+    assert "prod-eu" in registry
+    assert " staging " in registry
+    assert registry.ids() == ["prod-eu", "us_east.1", "staging"]
+    assert registry.items() == [
+        ("prod-eu", "client-eu"),
+        ("us_east.1", "client-us"),
+        ("staging", "client-stg"),
+    ]
+
+    assert registry.resolve() == ("staging", "client-stg")
+    assert registry.resolve("  ") == ("staging", "client-stg")
+    assert registry.resolve(" prod-eu ") == ("prod-eu", "client-eu")
+    assert registry.get() == "client-stg"
+    assert registry.get("us_east.1") == "client-us"
+    with pytest.raises(TargetNotFoundError):
+        registry.resolve("unknown")
+
+    registry.set_status("prod-eu", "degraded")
+    targets_by_id = {info.id: info for info in registry.list_targets()}
+    assert targets_by_id["prod-eu"].status == "degraded"
+    assert targets_by_id["prod-eu"].meta == "eu-west"
+    assert targets_by_id["prod-eu"].is_default is False
+    assert targets_by_id["staging"].is_default is True
+
+    registry.set_status("prod-eu", "offline", meta="timeout")
+    assert registry.list_targets()[0].meta == "timeout"
+
+    with pytest.raises(ValueError):
+        registry.register("prod-eu", "dup")
+    for bad_id in ("", "   ", "-leading", ".dot", "has space", "a" * 65):
+        with pytest.raises(ValueError):
+            registry.register(bad_id, "bad")
+    with pytest.raises(ValidationError):
+        registry.register("valid-id", "bad-label", label="   ")
+    with pytest.raises(ValidationError):
+        TargetInfo(id="ok", label="ok", extra_field="forbidden")  # type: ignore[call-arg]
+
+
+def test_parse_targets_json_validation() -> None:
+    assert parse_targets_json("", _TargetItem) == []
+    assert parse_targets_json("   ", _TargetItem) == []
+    assert parse_targets_json("[]", _TargetItem) == []
+
+    parsed = parse_targets_json(
+        '[{"id":"prod","endpoint":"https://prod.example.com"}]',
+        _TargetItem,
+    )
+    assert parsed == [_TargetItem(id="prod", endpoint="https://prod.example.com")]
+
+    no_id = parse_targets_json('[{"endpoint":"https://one.example.com"}]', _TargetNoId)
+    assert no_id == [_TargetNoId(endpoint="https://one.example.com")]
+
+    for invalid_json in ("{not-json", '{"id":"prod"}', "123"):
+        with pytest.raises(ValueError):
+            parse_targets_json(invalid_json, _TargetItem)
+
+    with pytest.raises(ValueError):
+        parse_targets_json('[{"id":"   ","endpoint":"https://a.example.com"}]', _TargetItem)
+    with pytest.raises(ValueError):
+        parse_targets_json(
+            '[{"id":"a","endpoint":"https://1.example.com"},'
+            '{"id":" a ","endpoint":"https://2.example.com"}]',
+            _TargetItem,
+        )
+    with pytest.raises(ValidationError):
+        parse_targets_json('[{"id":"a"}]', _TargetItem)
+
+
+async def test_session_registry_stats_and_byte_counters() -> None:
+    clock = _FakeClock(initial=100.0)
+    registry = SessionRegistry(max_sessions=2, idle_timeout_seconds=30.0, clock=clock)
+    ws1 = _FakeWebSocket()
+    ws2 = _FakeWebSocket()
+
+    assert registry.elapsed_seconds("missing") == 0.0
+    assert registry.stats("missing") is None
+    registry.record_bytes("missing", bytes_in=10, bytes_out=20)
+
+    sid = registry.register(ws1, actor="alice", target="pod/a", session_id="sess-1")
+    assert registry.elapsed_seconds(sid) == 0.0
+    assert registry.stats(sid) == SessionStats(
+        session_id="sess-1",
+        duration_seconds=0.0,
+        bytes_in=0,
+        bytes_out=0,
+    )
+
+    registry.record_bytes(sid, bytes_in=128, bytes_out=256)
+    registry.record_bytes(sid, bytes_in=-50, bytes_out=44)
+    clock.advance(12.3456)
+    assert registry.elapsed_seconds(sid) == pytest.approx(12.3456)
+    assert registry.stats(sid) == SessionStats(
+        session_id="sess-1",
+        duration_seconds=12.346,
+        bytes_in=128,
+        bytes_out=300,
+    )
+
+    registry.unregister(sid)
+    assert registry.elapsed_seconds(sid) == 0.0
+    assert registry.stats(sid) is None
+
+    re_sid = registry.register(ws1, actor="alice", target="pod/a", session_id="sess-1")
+    assert registry.stats(re_sid) == SessionStats(
+        session_id="sess-1",
+        duration_seconds=0.0,
+        bytes_in=0,
+        bytes_out=0,
+    )
+
+    async with registry.track(ws2, actor="bob", target="pod/b") as tracked_id:
+        registry.record_bytes(tracked_id, bytes_in=10, bytes_out=20)
+        clock.advance(2.5)
+        tracked_stats = registry.stats(tracked_id)
+        assert tracked_stats is not None
+        assert tracked_stats.duration_seconds == 2.5
+        assert tracked_stats.bytes_in == 10
+        assert tracked_stats.bytes_out == 20
+    assert registry.stats(tracked_id) is None
+
+    await registry.close_all()
+    assert registry.stats(re_sid) is None

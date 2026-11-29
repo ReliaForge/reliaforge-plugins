@@ -344,6 +344,7 @@ const sdkModule = {
       title: string
       description: string
       targetValue: string
+      warningBanner?: string
       confirmButtonLabel?: string
       cancelButtonLabel?: string
     } | null
@@ -355,9 +356,10 @@ const sdkModule = {
     if (!open || !request) return null
     return createElement(
       "div",
-      { role: "dialog" },
+      { role: "dialog", "data-testid": "confirm-action-dialog" },
       createElement("h2", null, request.title),
       createElement("p", null, request.description),
+      request.warningBanner ? createElement("p", { "data-testid": "confirm-warning-banner" }, request.warningBanner) : null,
       createElement("span", null, request.targetValue),
       error ? createElement("p", { role: "alert" }, error) : null,
       createElement("button", { type: "button", disabled: pending, onClick: onCancel }, request.cancelButtonLabel ?? "Cancel"),
@@ -366,8 +368,37 @@ const sdkModule = {
   },
   LogViewer: () => null,
   TerminalPane: () => null,
-  PluginLink: ({ to, pluginId = "gitops_argocd", children, ...rest }: { to: string; pluginId?: string; children?: ReactNode; [k: string]: unknown }) =>
-    createElement("a", { href: `/p/${pluginId}${to ? `/${to}` : ""}`, ...rest }, children),
+  CodeDiffViewer: ({
+    unifiedDiff,
+    oldValue,
+    newValue,
+    title,
+    emptyText,
+    ...rest
+  }: {
+    unifiedDiff?: string
+    oldValue?: string
+    newValue?: string
+    title?: string
+    emptyText?: string
+    [k: string]: unknown
+  }) => {
+    const content =
+      unifiedDiff ??
+      (oldValue !== undefined || newValue !== undefined ? `${oldValue ?? ""}\n${newValue ?? ""}` : "")
+    return createElement(
+      "div",
+      { "data-testid": "code-diff-viewer", ...rest },
+      title ? createElement("div", { "data-testid": "code-diff-title" }, title) : null,
+      content.trim()
+        ? createElement("pre", { "data-testid": "code-diff-content" }, content)
+        : createElement("div", { "data-testid": "code-diff-empty" }, emptyText ?? "No diff"),
+    )
+  },
+  PluginLink: ({ to, pluginId = "gitops_argocd", children, ...rest }: { to: string; pluginId?: string; children?: ReactNode; [k: string]: unknown }) => {
+    const suffix = to.startsWith("?") || to.startsWith("#") ? to : to ? `/${to.replace(/^\/+/, "")}` : ""
+    return createElement("a", { href: `/p/${pluginId}${suffix}`, ...rest }, children)
+  },
   apiFetch: (path: string, options?: ApiFetchOptions) => testSdkState.apiFetch(path, options),
   createEventSource: (path: string, init?: EventSourceInit) => testSdkState.createEventSource(path, init),
   createWebSocketUrl: (path: string) => testSdkState.createWebSocketUrl(path),

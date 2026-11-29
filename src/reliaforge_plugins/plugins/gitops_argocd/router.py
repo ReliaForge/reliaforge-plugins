@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Annotated, TypeVar
+from typing import TYPE_CHECKING, Annotated, TypeVar, cast
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from reliaforge.auth import ManagementPrincipal, current_principal
 
-from reliaforge_plugins._shared.guards import require_running
+from reliaforge_plugins._shared.guards import (
+    enforce_minimum_role,
+    require_operator,
+    require_running,
+)
 
 from .models import (
     ArgoActionExecuteRequest,
@@ -16,6 +21,7 @@ from .models import (
     ArgoActionPreviewRequest,
     ArgoActionPreviewResponse,
     ArgoApplicationDetailResponse,
+    ArgoApplicationDiffResponse,
     ArgoApplicationsResponse,
 )
 from .service import ArgoCdService, ArgoCdServiceError
@@ -50,6 +56,24 @@ async def _handle_async(plugin: Plugin, fn: Callable[[], Awaitable[_T]]) -> _T:
         ) from exc
 
 
+async def _resolve_operator_principal(
+    request: Request,
+    operator_principal: Annotated[ManagementPrincipal, Depends(require_operator)],
+) -> ManagementPrincipal:
+    """Honor FastAPI current_principal overrides while enforcing operator RBAC."""
+
+    override = request.app.dependency_overrides.get(current_principal)
+    if override is None:
+        return operator_principal
+    params = inspect.signature(override).parameters.values()
+    has_required_param = any(param.default is inspect.Parameter.empty for param in params)
+    resolved = override(request) if has_required_param else override()
+    if inspect.isawaitable(resolved):
+        resolved = await resolved
+    enforce_minimum_role(resolved, "operator")
+    return cast("ManagementPrincipal", resolved)
+
+
 def create_router(plugin: Plugin) -> APIRouter:
     """Create the FastAPI router gated by require_running(plugin)."""
 
@@ -68,14 +92,20 @@ def create_router(plugin: Plugin) -> APIRouter:
         service = _get_service(plugin)
         return await _handle_async(plugin, lambda: service.get_application(name))
 
+    @router.get("/applications/{name}/diff", response_model=ArgoApplicationDiffResponse)
+    async def get_application_diff(name: str) -> ArgoApplicationDiffResponse:
+        service = _get_service(plugin)
+        return await _handle_async(plugin, lambda: service.get_application_diff(name))
+
     @router.post(
         "/applications/{name}/actions/preview",
         response_model=ArgoActionPreviewResponse,
+        dependencies=[Depends(require_operator)],
     )
     async def preview_application_action(
         name: str,
         body: ArgoActionPreviewRequest,
-        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+        principal: Annotated[ManagementPrincipal, Depends(_resolve_operator_principal)],
     ) -> ArgoActionPreviewResponse:
         service = _get_service(plugin)
         return await _handle_async(
@@ -85,17 +115,19 @@ def create_router(plugin: Plugin) -> APIRouter:
                 action=body.action,
                 actor=principal.identity,
                 plugin=plugin,
+                revision_id=body.revision_id,
             ),
         )
 
     @router.post(
         "/applications/{name}/actions/execute",
         response_model=ArgoActionExecuteResponse,
+        dependencies=[Depends(require_operator)],
     )
     async def execute_application_action(
         name: str,
         body: ArgoActionExecuteRequest,
-        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+        principal: Annotated[ManagementPrincipal, Depends(_resolve_operator_principal)],
     ) -> ArgoActionExecuteResponse:
         service = _get_service(plugin)
         return await _handle_async(

@@ -33,6 +33,16 @@ class SessionEntry:
     last_activity: float
 
 
+@dataclass(frozen=True)
+class SessionStats:
+    """Duration and byte counters for a tracked terminal session."""
+
+    session_id: str
+    duration_seconds: float
+    bytes_in: int
+    bytes_out: int
+
+
 class SessionRegistry:
     """Instance-scoped tracker for active WebSocket connections."""
 
@@ -51,6 +61,7 @@ class SessionRegistry:
         self._idle_timeout_seconds = idle_timeout_seconds
         self._clock = clock or time.monotonic
         self._sessions: dict[str, SessionEntry] = {}
+        self._byte_counters: dict[str, tuple[int, int]] = {}
 
     @property
     def max_sessions(self) -> int:
@@ -88,6 +99,7 @@ class SessionRegistry:
             started_at=now,
             last_activity=now,
         )
+        self._byte_counters[assigned_id] = (0, 0)
         return assigned_id
 
     def touch(self, session_id: str) -> None:
@@ -105,6 +117,44 @@ class SessionRegistry:
             last_activity=self._clock(),
         )
 
+    def record_bytes(
+        self,
+        session_id: str,
+        *,
+        bytes_in: int = 0,
+        bytes_out: int = 0,
+    ) -> None:
+        """Accumulate incoming and outgoing byte counters for a tracked session."""
+
+        if session_id not in self._sessions:
+            return
+        cur_in, cur_out = self._byte_counters.get(session_id, (0, 0))
+        self._byte_counters[session_id] = (
+            cur_in + max(0, bytes_in),
+            cur_out + max(0, bytes_out),
+        )
+
+    def elapsed_seconds(self, session_id: str) -> float:
+        """Return elapsed duration in seconds for a tracked session, or 0.0 if missing."""
+
+        entry = self._sessions.get(session_id)
+        if entry is None:
+            return 0.0
+        return max(0.0, self._clock() - entry.started_at)
+
+    def stats(self, session_id: str) -> SessionStats | None:
+        """Return rounded duration and byte counters for an active session, or None if missing."""
+
+        if session_id not in self._sessions:
+            return None
+        bytes_in, bytes_out = self._byte_counters.get(session_id, (0, 0))
+        return SessionStats(
+            session_id=session_id,
+            duration_seconds=round(self.elapsed_seconds(session_id), 3),
+            bytes_in=bytes_in,
+            bytes_out=bytes_out,
+        )
+
     def is_idle_expired(self, session_id: str) -> bool:
         """Return whether an active session has exceeded idle_timeout_seconds."""
 
@@ -114,8 +164,9 @@ class SessionRegistry:
         return (self._clock() - entry.last_activity) >= self._idle_timeout_seconds
 
     def unregister(self, session_id: str) -> SessionEntry | None:
-        """Remove a session from the registry if present."""
+        """Remove a session and its byte counters from the registry if present."""
 
+        self._byte_counters.pop(session_id, None)
         return self._sessions.pop(session_id, None)
 
     def snapshot(self) -> tuple[SessionEntry, ...]:
@@ -144,6 +195,7 @@ class SessionRegistry:
 
         entries = tuple(self._sessions.values())
         self._sessions.clear()
+        self._byte_counters.clear()
         closed = 0
         for entry in entries:
             with contextlib.suppress(Exception):

@@ -13,12 +13,32 @@ services:
       RELIAFORGE_PROXY_TRUSTED_NETWORKS: '["198.51.100.0/24"]'
       RELIAFORGE_PROXY_SHARED_SECRET: "replace-with-32-char-random-secret-here"
       RELIAFORGE_OPS_AUDIT_DB_PATH: /data/audit.sqlite3
+
+      # Optional: 3-tier proxy RBAC (defaults to admin when group lists are unset)
+      # RELIAFORGE_PROXY_GROUPS_HEADER: X-ReliaForge-Groups
+      # RELIAFORGE_RBAC_OPERATOR_GROUPS: '["sre-operators"]'
+      # RELIAFORGE_RBAC_ADMIN_GROUPS: '["sre-admins"]'
+
+      # Optional: outbound audit webhook (json | slack | feishu | discord | telegram)
+      # RELIAFORGE_OPS_AUDIT_WEBHOOK_URL: https://hooks.example.com/services/replace-with-webhook-path
+      # RELIAFORGE_OPS_AUDIT_WEBHOOK_FORMAT: json
+
       # Optional: connect the upstream systems you run
       RELIAFORGE_PROXMOX_API_URL: https://pve.example.com:8006
       RELIAFORGE_PROXMOX_TOKEN_ID: example-ops@pve!reliaforge
       RELIAFORGE_PROXMOX_TOKEN_SECRET: "replace-with-pve-token-secret"
+
+      # Optional: Docker Compose (uncomment the read-only socket volume below when using unix://)
+      # RELIAFORGE_DOCKER_COMPOSE_API_URL: unix:///var/run/docker.sock
+
+      # Optional: Edge Health HTTP/TCP endpoint probes
+      # RELIAFORGE_EDGE_HEALTH_TARGETS_JSON: '[{"id":"api","name":"Public API","kind":"http","url":"https://api.example.com/healthz","expected_status":200}]'
+
+      # Optional: Storage & Backup mountpoint monitoring
+      # RELIAFORGE_STORAGE_BACKUP_MOUNTPOINTS_JSON: '[{"id":"nas","name":"Backup NAS","path":"/mnt/backups","kind":"nfs","warn_percent":80,"critical_percent":90}]'
     volumes:
       - reliaforge-data:/data
+      # - /var/run/docker.sock:/var/run/docker.sock:ro
 
 volumes:
   reliaforge-data:

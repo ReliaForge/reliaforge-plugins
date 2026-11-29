@@ -1,0 +1,31 @@
+{
+  "id": "dns_cache_ops",
+  "name": "DNS Diagnostics",
+  "version": "1.0.0",
+  "description": "Schema-driven runbooks for system DNS comparison, multi-resolver propagation checks, and authoritative DNS latency probes.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [
+    {
+      "id": "ops_audit",
+      "version": "^1.0.0",
+      "optional": true
+    }
+  ],
+  "capabilities": [],
+  "frontend": {
+    "category": "Operations",
+    "ui_mode": "schema",
+    "nav": [
+      {
+        "label": "DNS Diagnostics",
+        "label_zh": "DNS 诊断与核验",
+        "path": "",
+        "icon": "globe",
+        "order": 40,
+        "section": "operations"
+      }
+    ],
+    "provides_themes": []
+  }
+}

@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import csv
+import io
 import json
 import sqlite3
+import time
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
@@ -13,9 +20,14 @@ from reliaforge.app import create_app
 from reliaforge.config import AppSettings
 from reliaforge.plugins.contract import HealthStatus, PluginState
 from reliaforge.plugins.manager import PluginManager
+from reliaforge.plugins.settings import load_plugin_settings
 
-from reliaforge_plugins._shared.audit import AuditRecorderProtocol, AuditRecordInput
+from reliaforge_plugins._shared.audit import AuditEntryView, AuditRecorderProtocol, AuditRecordInput
 from reliaforge_plugins._shared.intents import RiskLevel
+from reliaforge_plugins.plugins.ops_audit.service import AuditRecorderService
+from reliaforge_plugins.plugins.ops_audit.settings import OpsAuditSettings, WebhookFormat
+from reliaforge_plugins.plugins.ops_audit.store import AuditStore
+from reliaforge_plugins.plugins.ops_audit.webhook import AuditWebhookNotifier
 
 PLUGINS_ROOT = Path(__file__).resolve().parent.parent / "src" / "reliaforge_plugins" / "plugins"
 
@@ -333,3 +345,440 @@ def test_ops_audit_http_filters_lifecycle_events_and_stopped_503(
         ]
         == "1.0.0"
     )
+
+
+def test_ops_audit_settings_webhook_validation_and_env_loading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = OpsAuditSettings()
+    assert defaults.webhook_url is None
+    assert defaults.webhook_format == "json"
+    assert defaults.webhook_timeout_seconds == 3.0
+    assert defaults.webhook_telegram_chat_id is None
+    assert defaults.webhook_verify_tls is True
+    assert defaults.webhook_enabled is False
+
+    coerced = OpsAuditSettings.model_validate(
+        {
+            "db_path": "   ",
+            "webhook_url": "   ",
+            "webhook_telegram_chat_id": "   ",
+        }
+    )
+    assert coerced.db_path is None
+    assert coerced.webhook_url is None
+    assert coerced.webhook_telegram_chat_id is None
+
+    with pytest.raises(ValidationError):
+        OpsAuditSettings.model_validate({"webhook_url": "ftp://hooks.example.com/audit"})
+    with pytest.raises(ValidationError):
+        OpsAuditSettings.model_validate({"webhook_url": "not-a-url"})
+    with pytest.raises(ValidationError):
+        OpsAuditSettings.model_validate({"webhook_format": "xml"})
+    with pytest.raises(ValidationError):
+        OpsAuditSettings(webhook_timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        OpsAuditSettings(webhook_timeout_seconds=31)
+
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_WEBHOOK_URL", "https://hooks.example.com/ops")
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_WEBHOOK_FORMAT", "telegram")
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_WEBHOOK_TIMEOUT_SECONDS", "5.5")
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_WEBHOOK_TELEGRAM_CHAT_ID", " -10012345 ")
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_WEBHOOK_VERIFY_TLS", "false")
+
+    loaded = load_plugin_settings(OpsAuditSettings, "ops_audit")
+    assert loaded.webhook_enabled is True
+    assert loaded.webhook_url is not None
+    assert loaded.webhook_url.get_secret_value() == "https://hooks.example.com/ops"
+    assert "hooks.example.com" not in repr(loaded)
+    assert loaded.webhook_format == "telegram"
+    assert loaded.webhook_timeout_seconds == 5.5
+    assert loaded.webhook_telegram_chat_id == "-10012345"
+    assert loaded.webhook_verify_tls is False
+
+
+@pytest.mark.parametrize(
+    ("webhook_format", "chat_id"),
+    [
+        ("json", None),
+        ("slack", None),
+        ("feishu", None),
+        ("discord", None),
+        ("telegram", "-100999"),
+        ("telegram", None),
+    ],
+)
+async def test_ops_audit_webhook_formats_and_secret_free_payload(
+    webhook_format: WebhookFormat,
+    chat_id: str | None,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as custom_client:
+        notifier = AuditWebhookNotifier(
+            webhook_url="https://hooks.example.com/audit",
+            webhook_format=webhook_format,
+            timeout_seconds=2.0,
+            telegram_chat_id=chat_id,
+            client=custom_client,
+        )
+        entry = AuditEntryView(
+            id="aud-0042",
+            timestamp=datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC),
+            plugin_id="kubernetes",
+            actor="alice@example.com",
+            action="rollout_restart",
+            target="deployment/default/web",
+            risk=RiskLevel.REVERSIBLE,
+            outcome="succeeded",
+            reason="Restarted deployment",
+            metadata={"namespace": "default"},
+        )
+        notifier.notify(entry, status="succeeded", summary="Restarted deployment")
+        await notifier.flush()
+        await notifier.aclose()
+
+    assert len(captured) == 1
+    payload = captured[0]
+    if webhook_format == "json":
+        assert payload == {
+            "id": "aud-0042",
+            "occurred_at": "2026-11-28T12:00:00Z",
+            "plugin_id": "kubernetes",
+            "actor": "alice@example.com",
+            "action_id": "rollout_restart",
+            "target": "deployment/default/web",
+            "risk": "reversible",
+            "status": "succeeded",
+            "outcome": "succeeded",
+            "summary": "Restarted deployment",
+        }
+    elif webhook_format == "slack":
+        assert "Restarted deployment" in payload["text"]
+        assert isinstance(payload["blocks"], list)
+        assert len(payload["blocks"]) >= 3
+    elif webhook_format == "feishu":
+        assert payload["msg_type"] == "text"
+        assert "deployment/default/web" in payload["content"]["text"]
+    elif webhook_format == "discord":
+        assert "kubernetes.rollout_restart" in payload["content"]
+    else:
+        assert "Restarted deployment" in payload["text"]
+        if chat_id:
+            assert payload["chat_id"] == chat_id
+        else:
+            assert "chat_id" not in payload
+
+
+async def test_ops_audit_webhook_failure_isolation_and_bounded_tasks() -> None:
+    # 1) HTTP 500, timeouts, and connection errors must never fail or delay record()
+    async def failing_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/timeout"):
+            await asyncio.sleep(0.5)
+            raise httpx.ReadTimeout("timed out", request=request)
+        if request.url.path.endswith("/connect-error"):
+            raise httpx.ConnectError("dns failure", request=request)
+        return httpx.Response(503, text="upstream down")
+
+    for suffix in ("/timeout", "/connect-error", "/server-error"):
+        notifier = AuditWebhookNotifier(
+            webhook_url=f"https://hooks.example.com{suffix}",
+            timeout_seconds=0.2,
+            transport=httpx.MockTransport(failing_handler),
+        )
+        store = AuditStore(db_path=None, max_entries=100)
+        await store.open()
+        service = AuditRecorderService(store, notifier=notifier)
+        try:
+            start = time.monotonic()
+            view = await service.record(
+                AuditRecordInput(
+                    plugin_id="kubernetes",
+                    actor="sre@example.com",
+                    action="scale",
+                    target="deployment/default/api",
+                    risk=RiskLevel.REVERSIBLE,
+                    outcome="succeeded",
+                    reason="Scaled API",
+                )
+            )
+            elapsed = time.monotonic() - start
+            assert view.id == "aud-0001"
+            assert elapsed < 0.2
+            await notifier.flush()
+            summary = await service.get_summary()
+            assert summary.webhook_enabled is True
+            assert summary.total_entries == 1
+        finally:
+            await notifier.aclose()
+            await store.close()
+
+    # 2) Bounded in-flight task set drops oldest cleanly when exceeding 32 pending tasks
+    release_event = asyncio.Event()
+    started_count = 0
+
+    async def blocking_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal started_count
+        started_count += 1
+        await release_event.wait()
+        return httpx.Response(200)
+
+    bounded = AuditWebhookNotifier(
+        webhook_url="https://hooks.example.com/bounded",
+        timeout_seconds=2.0,
+        transport=httpx.MockTransport(blocking_handler),
+    )
+    try:
+        for idx in range(40):
+            bounded.notify(
+                AuditEntryView(
+                    id=f"aud-{idx:04d}",
+                    timestamp=datetime.now(UTC),
+                    plugin_id="ops_audit",
+                    actor="operator",
+                    action="test",
+                    target=f"target-{idx}",
+                    risk=RiskLevel.SAFE,
+                    outcome="succeeded",
+                ),
+                status="succeeded",
+                summary=f"event-{idx}",
+            )
+        assert bounded.pending_count <= 32
+        assert bounded.dropped_count == 8
+        release_event.set()
+        await bounded.flush()
+        assert bounded.pending_count == 0
+    finally:
+        await bounded.aclose()
+
+
+def test_ops_audit_plugin_lifecycle_closes_webhook_and_reports_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_DB_PATH", "")
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_WEBHOOK_URL", "https://hooks.example.com/events")
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_WEBHOOK_FORMAT", "slack")
+
+    with TestClient(create_app(_make_dev_settings())) as client:
+        summary = client.get("/api/v1/plugins/ops_audit/summary").json()
+        assert summary["webhook_enabled"] is True
+        plugin_instance = client.app.state.plugin_manager._records["ops_audit"].instance  # type: ignore[attr-defined]
+        assert plugin_instance._notifier is not None
+
+    assert plugin_instance._notifier is None
+
+
+def test_ops_audit_search_time_range_export_and_terminal_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RELIAFORGE_OPS_AUDIT_DB_PATH", "")
+
+    with TestClient(create_app(_make_dev_settings())) as client:
+        recorder = client.app.state.plugin_manager._services.get("ops_audit.recorder")  # type: ignore[attr-defined]
+        assert isinstance(recorder, AuditRecorderProtocol)
+
+        loop = asyncio.new_event_loop()
+        try:
+            first = loop.run_until_complete(
+                recorder.record(
+                    AuditRecordInput(
+                        plugin_id="proxmox",
+                        actor="=CMD|'/C calc'!A0",
+                        action="lxc.terminal",
+                        target="pve-01/lxc/101",
+                        risk=RiskLevel.SENSITIVE,
+                        outcome="closed",
+                        reason="Closed LXC terminal session on pve-01/lxc/101",
+                        metadata={"duration_seconds": 42, "bytes_in": 120, "bytes_out": 2048},
+                    )
+                )
+            )
+            time.sleep(0.02)
+            midpoint = datetime.now(UTC)
+            time.sleep(0.02)
+            second = loop.run_until_complete(
+                recorder.record(
+                    AuditRecordInput(
+                        plugin_id="kubernetes",
+                        actor="+operator@example.com",
+                        action="pod.exec",
+                        target="app_100%_test",
+                        risk=RiskLevel.SENSITIVE,
+                        outcome="closed",
+                        reason="Closed pod exec session on web-2s",
+                        metadata={"duration_seconds": 12.5},
+                    )
+                )
+            )
+            loop.run_until_complete(
+                recorder.record(
+                    AuditRecordInput(
+                        plugin_id="kubernetes",
+                        actor="@admin",
+                        action="scale",
+                        target="appX100Ytest",
+                        risk=RiskLevel.REVERSIBLE,
+                        outcome="closed",
+                        reason="Closed session (15s)",
+                        metadata={"duration_seconds": 15},
+                    )
+                )
+            )
+            loop.run_until_complete(
+                recorder.record(
+                    AuditRecordInput(
+                        plugin_id="kubernetes",
+                        actor="-bot",
+                        action="rollout",
+                        target="deployment/default/web\\api",
+                        risk=RiskLevel.REVERSIBLE,
+                        outcome="succeeded",
+                        reason="Rolled out web",
+                    )
+                )
+            )
+        finally:
+            loop.close()
+
+        # Terminal duration formatting without duplicating already-mentioned duration
+        first_http = client.get(f"/api/v1/plugins/ops_audit/entries/{first.id}").json()
+        assert first_http["summary"] == "Closed LXC terminal session on pve-01/lxc/101 (42s)"
+        second_http = client.get(f"/api/v1/plugins/ops_audit/entries/{second.id}").json()
+        assert second_http["summary"] == "Closed pod exec session on web-2s (12.5s)"
+        third_http = client.get("/api/v1/plugins/ops_audit/entries/aud-0003").json()
+        assert third_http["summary"] == "Closed session (15s)"
+
+        # Case-insensitive q search with escaped LIKE wildcards
+        pct_search = client.get("/api/v1/plugins/ops_audit/entries", params={"q": "100%_"}).json()
+        assert pct_search["total"] == 1
+        assert pct_search["entries"][0]["target"] == "app_100%_test"
+
+        slash_search = client.get(
+            "/api/v1/plugins/ops_audit/entries",
+            params={"q": "web\\api"},
+        ).json()
+        assert slash_search["total"] == 1
+
+        summary_search = client.get(
+            "/api/v1/plugins/ops_audit/entries",
+            params={"q": "POD EXEC"},
+        ).json()
+        assert summary_search["total"] == 1
+        assert summary_search["entries"][0]["id"] == second.id
+
+        id_search = client.get(
+            "/api/v1/plugins/ops_audit/entries",
+            params={"q": first.id},
+        ).json()
+        assert id_search["total"] == 1
+        assert id_search["entries"][0]["id"] == first.id
+
+        plugin_search = client.get(
+            "/api/v1/plugins/ops_audit/entries",
+            params={"q": "proxmox"},
+        ).json()
+        assert plugin_search["total"] == 1
+        assert plugin_search["entries"][0]["plugin_id"] == "proxmox"
+
+        # Time range filtering (since & until) and HTTP 400 on invalid timestamps
+        midpoint_iso = midpoint.isoformat().replace("+00:00", "Z")
+        since_resp = client.get(
+            "/api/v1/plugins/ops_audit/entries",
+            params={"since": midpoint_iso},
+        ).json()
+        assert since_resp["total"] == 3
+        until_resp = client.get(
+            "/api/v1/plugins/ops_audit/entries",
+            params={"until": midpoint_iso},
+        ).json()
+        assert until_resp["total"] == 1
+        assert until_resp["entries"][0]["id"] == first.id
+        empty_window = client.get(
+            "/api/v1/plugins/ops_audit/entries",
+            params={"since": second_http["occurred_at"], "until": midpoint_iso},
+        ).json()
+        assert empty_window["total"] == 0
+
+        assert (
+            client.get(
+                "/api/v1/plugins/ops_audit/entries",
+                params={"since": "not-a-date"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/api/v1/plugins/ops_audit/entries",
+                params={"until": "2026-99-99"},
+            ).status_code
+            == 400
+        )
+
+        # JSONL export
+        jsonl_resp = client.get(
+            "/api/v1/plugins/ops_audit/entries/export",
+            params={"format": "jsonl", "q": "100%"},
+        )
+        assert jsonl_resp.status_code == 200
+        assert jsonl_resp.headers["content-type"].startswith("application/x-ndjson")
+        assert (
+            'attachment; filename="reliaforge-ops-audit.jsonl"'
+            in jsonl_resp.headers["content-disposition"]
+        )
+        jsonl_lines = [json.loads(line) for line in jsonl_resp.text.strip().splitlines()]
+        assert len(jsonl_lines) == 1
+        assert jsonl_lines[0]["target"] == "app_100%_test"
+
+        # CSV export with spreadsheet formula injection neutralization
+        csv_resp = client.get(
+            "/api/v1/plugins/ops_audit/entries/export",
+            params={"format": "csv"},
+        )
+        assert csv_resp.status_code == 200
+        assert csv_resp.headers["content-type"].startswith("text/csv")
+        assert (
+            'attachment; filename="reliaforge-ops-audit.csv"'
+            in csv_resp.headers["content-disposition"]
+        )
+        rows = list(csv.reader(io.StringIO(csv_resp.text)))
+        assert rows[0] == [
+            "id",
+            "occurred_at",
+            "actor",
+            "plugin_id",
+            "action_id",
+            "target",
+            "risk",
+            "status",
+            "summary",
+        ]
+        actors = {row[2] for row in rows[1:]}
+        assert "'=CMD|'/C calc'!A0" in actors
+        assert "'+operator@example.com" in actors
+        assert "'@admin" in actors
+        assert "'-bot" in actors
+
+        assert (
+            client.get(
+                "/api/v1/plugins/ops_audit/entries/export",
+                params={"format": "xlsx"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                "/api/v1/plugins/ops_audit/entries/export",
+                params={"since": "invalid"},
+            ).status_code
+            == 400
+        )
+
+        # Stopped plugin returns 503 on export as well
+        assert client.post("/api/v1/plugins/ops_audit/stop").status_code == 200
+        assert client.get("/api/v1/plugins/ops_audit/entries/export").status_code == 503

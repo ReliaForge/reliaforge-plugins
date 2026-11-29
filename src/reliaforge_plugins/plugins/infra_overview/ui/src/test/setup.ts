@@ -188,6 +188,7 @@ const sdkModule = {
     meta,
     detail,
     chart,
+    tone,
     ...rest
   }: {
     label: ReactNode
@@ -195,11 +196,12 @@ const sdkModule = {
     meta?: ReactNode
     detail?: ReactNode
     chart?: ReactNode
+    tone?: string
     [k: string]: unknown
   }) =>
     createElement(
       "div",
-      rest,
+      { "data-tile-tone": tone, ...rest },
       createElement("div", null, label, meta ?? null),
       createElement("div", null, value, chart ?? null),
       detail ? createElement("div", null, detail) : null,
@@ -219,9 +221,13 @@ const sdkModule = {
     children?: ReactNode
     [k: string]: unknown
   }) => {
-    const trimmed = to.replace(/^\/+|\/+$/g, "")
+    const raw = to.trim()
+    const qIdx = raw.search(/[?#]/)
+    const pathPart = qIdx === -1 ? raw : raw.slice(0, qIdx)
+    const suffix = qIdx === -1 ? "" : raw.slice(qIdx)
+    const trimmed = pathPart.replace(/^\/+|\/+$/g, "")
     const semantic = trimmed ? `/p/${pluginId}/${trimmed}` : `/p/${pluginId}`
-    return createElement("a", { href: buildPathFor(semantic), ...rest }, children)
+    return createElement("a", { href: `${buildPathFor(semantic)}${suffix}`, ...rest }, children)
   },
   apiFetch: (path: string, options?: ApiFetchOptions) => testSdkState.apiFetch(path, options),
   createEventSource: () => ({ close: () => undefined }) as unknown as EventSource,

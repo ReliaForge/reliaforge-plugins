@@ -38,9 +38,16 @@ class KubeAuditUnavailableError(RuntimeError):
 class KubeUpstreamError(KubeError):
     """Raised when the Kubernetes APIServer fails or returns an HTTP error."""
 
-    def __init__(self, message: str, *, status_code: int = 502) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        upstream_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.upstream_status = upstream_status
 
 
 class KubernetesClient:
@@ -237,17 +244,27 @@ class KubernetesClient:
         if 200 <= response.status_code < 300:
             return
         if response.status_code == 404:
-            raise KubeUpstreamError("Kubernetes resource not found", status_code=404)
+            raise KubeUpstreamError(
+                "Kubernetes resource not found",
+                status_code=404,
+                upstream_status=404,
+            )
         if response.status_code in {401, 403}:
             raise KubeUpstreamError(
                 "Kubernetes API rejected credentials or RBAC permissions",
                 status_code=response.status_code if response.status_code == 403 else 502,
+                upstream_status=response.status_code,
             )
         if response.status_code == 409:
-            raise KubeUpstreamError("Kubernetes resource conflict", status_code=409)
+            raise KubeUpstreamError(
+                "Kubernetes resource conflict",
+                status_code=409,
+                upstream_status=409,
+            )
         raise KubeUpstreamError(
             f"Kubernetes API returned HTTP {response.status_code}",
             status_code=502,
+            upstream_status=response.status_code,
         )
 
     async def aclose(self) -> None:

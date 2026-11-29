@@ -29,9 +29,16 @@ class ProxmoxValidationError(ProxmoxError):
 class ProxmoxUpstreamError(ProxmoxError):
     """Raised when the Proxmox API fails or returns an unexpected status."""
 
-    def __init__(self, message: str, *, status_code: int = 502) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        upstream_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.upstream_status = upstream_status
 
 
 def _build_ssl_context(
@@ -101,6 +108,16 @@ class ProxmoxClient:
             f"?port={encoded_port}&vncticket={encoded_ticket}"
         )
 
+    async def get_envelope(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Send a GET request and return PVE's parsed {"data": ..., ...} envelope."""
+
+        return await self._request_envelope("GET", path, params=params)
+
     async def get_data(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
         """Send a GET request and unwrap PVE's {"data": ...} payload."""
 
@@ -117,14 +134,63 @@ class ProxmoxClient:
 
         return await self._request_data("POST", path, data=data, params=params)
 
-    async def _request_data(
+    async def delete_data(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
+        """Send a DELETE request and unwrap PVE's {"data": ...} payload."""
+
+        return await self._request_data("DELETE", path, params=params)
+
+    @staticmethod
+    def _parse_response_envelope(response: httpx.Response) -> dict[str, Any]:
+        if response.status_code == 404:
+            raise ProxmoxUpstreamError(
+                "Proxmox resource not found",
+                status_code=404,
+                upstream_status=404,
+            )
+        if response.status_code == 401:
+            raise ProxmoxUpstreamError(
+                "Proxmox API rejected credentials",
+                status_code=502,
+                upstream_status=401,
+            )
+        if response.status_code == 403:
+            raise ProxmoxUpstreamError(
+                "Proxmox API permission denied",
+                status_code=403,
+                upstream_status=403,
+            )
+        if not 200 <= response.status_code < 300:
+            raise ProxmoxUpstreamError(
+                f"Proxmox API returned HTTP {response.status_code}",
+                status_code=502,
+                upstream_status=response.status_code,
+            )
+        if response.status_code == 204:
+            return {"data": None}
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ProxmoxUpstreamError(
+                "Proxmox API returned invalid JSON",
+                status_code=502,
+                upstream_status=response.status_code,
+            ) from exc
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise ProxmoxUpstreamError(
+                "Proxmox API envelope missing data field",
+                status_code=502,
+                upstream_status=response.status_code,
+            )
+        return payload
+
+    async def _request_envelope(
         self,
         method: str,
         path: str,
         *,
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
-    ) -> Any:
+    ) -> dict[str, Any]:
         try:
             response = await self._http.request(method, path, params=params, data=data)
         except httpx.TimeoutException as exc:
@@ -134,27 +200,18 @@ class ProxmoxClient:
                 f"Proxmox API request failed ({type(exc).__name__})",
                 status_code=502,
             ) from exc
+        return self._parse_response_envelope(response)
 
-        if response.status_code == 404:
-            raise ProxmoxUpstreamError("Proxmox resource not found", status_code=404)
-        if response.status_code in {401, 403}:
-            raise ProxmoxUpstreamError("Proxmox API rejected credentials", status_code=502)
-        if not 200 <= response.status_code < 300:
-            raise ProxmoxUpstreamError(
-                f"Proxmox API returned HTTP {response.status_code}",
-                status_code=502,
-            )
-
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ProxmoxUpstreamError(
-                "Proxmox API returned invalid JSON",
-                status_code=502,
-            ) from exc
-        if not isinstance(payload, dict) or "data" not in payload:
-            raise ProxmoxUpstreamError("Proxmox API envelope missing data field", status_code=502)
-        return payload["data"]
+    async def _request_data(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> Any:
+        envelope = await self._request_envelope(method, path, params=params, data=data)
+        return envelope["data"]
 
     async def aclose(self) -> None:
         """Close the underlying bounded httpx client."""

@@ -1,0 +1,31 @@
+{
+  "id": "endpoint_triage",
+  "name": "Endpoint Triage",
+  "version": "1.0.0",
+  "description": "Schema-driven runbooks for HTTP redirect and security-header probes, TLS certificate inspection, and TCP connect latency diagnostics.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [
+    {
+      "id": "ops_audit",
+      "version": "^1.0.0",
+      "optional": true
+    }
+  ],
+  "capabilities": [],
+  "frontend": {
+    "category": "Operations",
+    "ui_mode": "schema",
+    "nav": [
+      {
+        "label": "Endpoint Triage",
+        "label_zh": "端点排障",
+        "path": "",
+        "icon": "activity",
+        "order": 45,
+        "section": "operations"
+      }
+    ],
+    "provides_themes": []
+  }
+}

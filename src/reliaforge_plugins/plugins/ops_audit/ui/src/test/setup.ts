@@ -329,8 +329,15 @@ const sdkModule = {
   ConfirmActionDialog: () => null,
   LogViewer: () => null,
   TerminalPane: () => null,
-  PluginLink: ({ to, pluginId = "ops_audit", children, ...rest }: { to: string; pluginId?: string; children?: ReactNode; [k: string]: unknown }) =>
-    createElement("a", { href: `/p/${pluginId}${to ? `/${to}` : ""}`, ...rest }, children),
+  PluginLink: ({ to, pluginId = "ops_audit", children, ...rest }: { to: string; pluginId?: string; children?: ReactNode; [k: string]: unknown }) => {
+    const raw = to.trim()
+    const sepIndex = raw.search(/[?#]/)
+    const pathPart = sepIndex === -1 ? raw : raw.slice(0, sepIndex)
+    const suffix = sepIndex === -1 ? "" : raw.slice(sepIndex)
+    const trimmed = pathPart.replace(/^\/+|\/+$/g, "")
+    const base = `/p/${encodeURIComponent(pluginId)}${trimmed ? `/${trimmed}` : ""}`
+    return createElement("a", { href: `${base}${suffix}`, ...rest }, children)
+  },
   apiFetch: (path: string, options?: ApiFetchOptions) => testSdkState.apiFetch(path, options),
   createEventSource: (path: string, init?: EventSourceInit) => testSdkState.createEventSource(path, init),
   createWebSocketUrl: (path: string) => testSdkState.createWebSocketUrl(path),

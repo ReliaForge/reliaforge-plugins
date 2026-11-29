@@ -1,48 +1,98 @@
 import {
-  Badge,
   Button,
   ConfirmActionDialog,
-  DataTable,
-  LogViewer,
   PageHeader,
-  RelativeTime,
-  RowActions,
   Sheet,
   Sparkline,
   StatGrid,
   StatTile,
   StatePanel,
-  Status,
   apiFetch,
   useLocale,
   type ConfirmActionRequest,
-  type DataTableColumn,
-  type LogLine,
   type PluginPageProps,
   type SparklineColor,
   type StatTileProps,
-  type StatusTone,
 } from "@reliaforge/plugin-sdk"
-import { BellOff, ExternalLink, FileSearch, LineChart, Plus, RefreshCw, Trash2 } from "lucide-react"
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
+import {
+  BellOff,
+  ExternalLink,
+  FileSearch,
+  GitBranch,
+  LineChart,
+  Plus,
+  RefreshCw,
+} from "lucide-react"
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { AlertTriageSheet } from "./AlertTriageSheet"
+import { AlertsAndRulesPanel } from "./AlertsAndRulesPanel"
+import { LogsExplorerPanel, type LogsFilterOverrides } from "./LogsExplorerPanel"
+import { PromqlExplorerPanel } from "./PromqlExplorerPanel"
+import { ScrapeTargetsPanel } from "./ScrapeTargetsPanel"
+import { ServiceFlowMapPanel } from "./ServiceFlowMapPanel"
+import { TopConsumersGrid } from "./TopConsumersGrid"
+import { TraceWaterfallSheet } from "./TraceWaterfallSheet"
 import { getObservabilityCopy } from "./i18n"
 import type {
   ActionExecuteResponse,
   ActionPreviewResponse,
+  AlertCorrelationResponse,
   AlertItem,
   AlertsResponse,
   BackendHealth,
+  FlowVerdictFilter,
   LogLabelValuesResponse,
   LogLabelsResponse,
   LogQueryResponse,
   MetricCard,
   MetricsSummaryResponse,
   ObservabilityStatusResponse,
-  SilenceItem,
+  PrometheusRuleItem,
+  PrometheusRulesResponse,
+  PromqlExploreMode,
+  PromqlExploreRange,
+  PromqlExploreResponse,
+  ScrapeTargetsResponse,
+  ServiceFlowMapResponse,
   SilenceMatcher,
+  TopConsumersResponse,
+  TraceDetailResponse,
+  TraceSearchResponse,
+  TraceServicesResponse,
+  TraceStatusFilter,
+  TraceTimeRange,
 } from "./types"
 
-type ObsTab = "logs" | "metrics" | "alerts"
+type ObsTab = "metrics" | "logs" | "traces" | "alerts"
+
+const DEFAULT_PROMQL_QUERY = '100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m])))'
+
+function readInitialUrlContext(): {
+  tab: ObsTab
+  namespace: string
+  pod: string
+  app: string
+} {
+  if (typeof window === "undefined") {
+    return { tab: "metrics", namespace: "", pod: "", app: "" }
+  }
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const rawTab = params.get("tab")?.trim().toLowerCase()
+    const tab: ObsTab =
+      rawTab === "metrics" || rawTab === "logs" || rawTab === "traces" || rawTab === "alerts"
+        ? rawTab
+        : "metrics"
+    return {
+      tab,
+      namespace: params.get("ns")?.trim() || params.get("namespace")?.trim() || "",
+      pod: params.get("pod")?.trim() || "",
+      app: params.get("app")?.trim() || params.get("service")?.trim() || "",
+    }
+  } catch {
+    return { tab: "metrics", namespace: "", pod: "", app: "" }
+  }
+}
 
 function isMetaAlert(alert: AlertItem): boolean {
   return (
@@ -50,6 +100,15 @@ function isMetaAlert(alert: AlertItem): boolean {
     || alert.alertname === "Watchdog"
     || alert.alertname === "InfoInhibitor"
     || alert.severity.trim().toLowerCase() === "none"
+  )
+}
+
+function isMetaRule(rule: PrometheusRuleItem): boolean {
+  return (
+    Boolean(rule.is_meta)
+    || rule.name === "Watchdog"
+    || rule.name === "InfoInhibitor"
+    || rule.severity.trim().toLowerCase() === "none"
   )
 }
 
@@ -86,29 +145,6 @@ function metricSparklineColor(tone: string): SparklineColor {
   return "accent"
 }
 
-function resolveSeverityStatus(
-  severity: string,
-  copy: ReturnType<typeof getObservabilityCopy>,
-): { tone?: StatusTone; label?: string } {
-  const norm = severity.trim().toLowerCase()
-  if (norm === "critical") return { tone: "danger", label: copy.sevCritical }
-  if (norm === "error") return { tone: "danger" }
-  if (norm === "warning") return { tone: "warning" }
-  if (norm === "info") return { tone: "info", label: copy.sevInfo }
-  if (norm === "none") return { tone: "neutral", label: copy.sevNone }
-  return { tone: "neutral" }
-}
-
-function resolveSilenceStatus(
-  state: string,
-  copy: ReturnType<typeof getObservabilityCopy>,
-): { tone: StatusTone; label: string } {
-  const norm = state.trim().toLowerCase()
-  if (norm === "active") return { tone: "info", label: copy.silenceActive }
-  if (norm === "pending") return { tone: "warning", label: copy.silencePending }
-  return { tone: "neutral", label: copy.silenceExpired }
-}
-
 function formatSeriesRange(card: MetricCard, minLabel: string, maxLabel: string): string | undefined {
   if (card.series.length === 0) return undefined
   const values = card.series.map((p) => p.value)
@@ -124,37 +160,99 @@ interface PendingActionState {
 export function ObservabilityPage(_props: PluginPageProps) {
   const { locale } = useLocale()
   const copy = getObservabilityCopy(locale)
+  const initialUrl = useMemo(() => readInitialUrlContext(), [])
 
-  const [tab, setTab] = useState<ObsTab>("logs")
+  const [tab, setTab] = useState<ObsTab>(initialUrl.tab)
   const [status, setStatus] = useState<ObservabilityStatusResponse | null>(null)
   const [statusLoading, setStatusLoading] = useState(true)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
+  // Pillar 1: Metrics
+  const [metrics, setMetrics] = useState<MetricsSummaryResponse | null>(null)
+  const [metricsLoading, setMetricsLoading] = useState(false)
+  const [metricsError, setMetricsError] = useState<string | null>(null)
+
+  const [topConsumers, setTopConsumers] = useState<TopConsumersResponse | null>(null)
+  const [topConsumersLoading, setTopConsumersLoading] = useState(false)
+  const [topConsumersError, setTopConsumersError] = useState<string | null>(null)
+
+  const [promqlQuery, setPromqlQuery] = useState(DEFAULT_PROMQL_QUERY)
+  const [promqlMode, setPromqlMode] = useState<PromqlExploreMode>("range")
+  const [promqlRange, setPromqlRange] = useState<PromqlExploreRange>("1h")
+  const [promqlResult, setPromqlResult] = useState<PromqlExploreResponse | null>(null)
+  const [promqlLoading, setPromqlLoading] = useState(false)
+  const [promqlError, setPromqlError] = useState<string | null>(null)
+
+  const [scrapeTargets, setScrapeTargets] = useState<ScrapeTargetsResponse | null>(null)
+  const [scrapeTargetsLoading, setScrapeTargetsLoading] = useState(false)
+  const [scrapeTargetsError, setScrapeTargetsError] = useState<string | null>(null)
+
+  // Pillar 2: Logs
   const [labelValues, setLabelValues] = useState<Record<string, string[]>>({
     namespace: [],
     app: [],
     pod: [],
   })
-  const [namespaceFilter, setNamespaceFilter] = useState("")
-  const [appFilter, setAppFilter] = useState("")
-  const [podFilter, setPodFilter] = useState("")
+  const [namespaceFilter, setNamespaceFilter] = useState(
+    initialUrl.tab === "logs" ? initialUrl.namespace : "",
+  )
+  const [appFilter, setAppFilter] = useState(initialUrl.tab === "logs" ? initialUrl.app : "")
+  const [podFilter, setPodFilter] = useState(initialUrl.tab === "logs" ? initialUrl.pod : "")
   const [levelFilter, setLevelFilter] = useState("")
   const [rangeFilter, setRangeFilter] = useState("1h")
   const [limitFilter, setLimitFilter] = useState("200")
   const [searchFilter, setSearchFilter] = useState("")
+  const [excludeNoise, setExcludeNoise] = useState(false)
+  const [logBucketStart, setLogBucketStart] = useState<number | null>(null)
+  const [logBucketEnd, setLogBucketEnd] = useState<number | null>(null)
   const [logResult, setLogResult] = useState<LogQueryResponse | null>(null)
   const [logsLoading, setLogsLoading] = useState(false)
   const [logsError, setLogsError] = useState<string | null>(null)
 
-  const [metrics, setMetrics] = useState<MetricsSummaryResponse | null>(null)
-  const [metricsLoading, setMetricsLoading] = useState(false)
-  const [metricsError, setMetricsError] = useState<string | null>(null)
+  // Pillar 3: Service Flow Map (Hubble eBPF / K8s+Tempo) & Tempo Traces
+  const [flowNamespaceFilter, setFlowNamespaceFilter] = useState(
+    initialUrl.tab === "traces" ? initialUrl.namespace : "",
+  )
+  const [flowVerdictFilter, setFlowVerdictFilter] = useState<FlowVerdictFilter>("all")
+  const [flowHideSystemNoise, setFlowHideSystemNoise] = useState(true)
+  const [flowMap, setFlowMap] = useState<ServiceFlowMapResponse | null>(null)
+  const [flowMapLoading, setFlowMapLoading] = useState(false)
+  const [flowMapError, setFlowMapError] = useState<string | null>(null)
 
+  const [traceServices, setTraceServices] = useState<string[]>([])
+  const [traceServiceFilter, setTraceServiceFilter] = useState(
+    initialUrl.tab === "traces" ? initialUrl.app : "",
+  )
+  const [traceStatusFilter, setTraceStatusFilter] = useState<TraceStatusFilter>("all")
+  const [traceMinDurationMs, setTraceMinDurationMs] = useState("")
+  const [traceRangeFilter, setTraceRangeFilter] = useState<TraceTimeRange>("1h")
+  const [directTraceId, setDirectTraceId] = useState("")
+  const [tracesData, setTracesData] = useState<TraceSearchResponse | null>(null)
+  const [tracesLoading, setTracesLoading] = useState(false)
+  const [tracesError, setTracesError] = useState<string | null>(null)
+
+  const [waterfallOpen, setWaterfallOpen] = useState(false)
+  const [waterfallTraceId, setWaterfallTraceId] = useState<string | null>(null)
+  const [waterfallTrace, setWaterfallTrace] = useState<TraceDetailResponse | null>(null)
+  const [waterfallLoading, setWaterfallLoading] = useState(false)
+  const [waterfallError, setWaterfallError] = useState<string | null>(null)
+
+  // Pillar 4: Alerts & Rules
   const [alertsData, setAlertsData] = useState<AlertsResponse | null>(null)
   const [alertsLoading, setAlertsLoading] = useState(false)
   const [alertsError, setAlertsError] = useState<string | null>(null)
   const [showMetaAlerts, setShowMetaAlerts] = useState(false)
+
+  const [rulesData, setRulesData] = useState<PrometheusRulesResponse | null>(null)
+  const [rulesLoading, setRulesLoading] = useState(false)
+  const [rulesError, setRulesError] = useState<string | null>(null)
+
+  const [triageOpen, setTriageOpen] = useState(false)
+  const [triageAlert, setTriageAlert] = useState<AlertItem | null>(null)
+  const [triageData, setTriageData] = useState<AlertCorrelationResponse | null>(null)
+  const [triageLoading, setTriageLoading] = useState(false)
+  const [triageError, setTriageError] = useState<string | null>(null)
 
   const [silenceSheetOpen, setSilenceSheetOpen] = useState(false)
   const [matchers, setMatchers] = useState<SilenceMatcher[]>([
@@ -167,6 +265,26 @@ export function ObservabilityPage(_props: PluginPageProps) {
   const [pendingAction, setPendingAction] = useState<PendingActionState | null>(null)
   const [actionExecuting, setActionExecuting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+
+  const traceDetailReqRef = useRef(0)
+  const promqlReqRef = useRef(0)
+
+  const selectTab = useCallback((nextTab: ObsTab) => {
+    setTab(nextTab)
+    if (typeof window === "undefined") return
+    try {
+      if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
+        return
+      }
+      const params = new URLSearchParams(window.location.search)
+      params.set("tab", nextTab)
+      const nextSearch = params.toString()
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`
+      window.history.replaceState(window.history.state, "", nextUrl)
+    } catch {
+      // Ignore restricted history API contexts.
+    }
+  }, [])
 
   const loadLokiLabels = useCallback(async () => {
     try {
@@ -191,29 +309,69 @@ export function ObservabilityPage(_props: PluginPageProps) {
     }
   }, [])
 
-  const runLogQuery = useCallback(async () => {
-    setLogsLoading(true)
-    setLogsError(null)
-    try {
-      const params = new URLSearchParams()
-      if (namespaceFilter) params.set("namespace", namespaceFilter)
-      if (appFilter) params.set("app", appFilter)
-      if (podFilter) params.set("pod", podFilter)
-      if (levelFilter) params.set("level", levelFilter)
-      if (searchFilter.trim()) params.set("search", searchFilter.trim())
-      params.set("range", rangeFilter)
-      params.set("limit", limitFilter)
-      params.set("direction", "backward")
-      const payload = await apiFetch<LogQueryResponse>(
-        `/plugins/observability/logs/query?${params.toString()}`,
-      )
-      setLogResult(payload)
-    } catch (err) {
-      setLogsError(err instanceof Error ? err.message : copy.errorFallback)
-    } finally {
-      setLogsLoading(false)
-    }
-  }, [appFilter, copy.errorFallback, levelFilter, limitFilter, namespaceFilter, podFilter, rangeFilter, searchFilter])
+  const runLogQuery = useCallback(
+    async (overrides?: LogsFilterOverrides) => {
+      const nextNamespace =
+        overrides?.namespace !== undefined ? overrides.namespace : namespaceFilter
+      const nextApp = overrides?.app !== undefined ? overrides.app : appFilter
+      const nextPod = overrides?.pod !== undefined ? overrides.pod : podFilter
+      const nextLevel = overrides?.level !== undefined ? overrides.level : levelFilter
+      const nextSearch = overrides?.search !== undefined ? overrides.search : searchFilter
+      const nextExcludeNoise =
+        overrides?.excludeNoise !== undefined ? overrides.excludeNoise : excludeNoise
+      const nextStart = overrides?.start !== undefined ? overrides.start : logBucketStart
+      const nextEnd = overrides?.end !== undefined ? overrides.end : logBucketEnd
+
+      if (overrides?.namespace !== undefined) setNamespaceFilter(overrides.namespace)
+      if (overrides?.app !== undefined) setAppFilter(overrides.app)
+      if (overrides?.pod !== undefined) setPodFilter(overrides.pod)
+      if (overrides?.level !== undefined) setLevelFilter(overrides.level)
+      if (overrides?.search !== undefined) setSearchFilter(overrides.search)
+      if (overrides?.excludeNoise !== undefined) setExcludeNoise(overrides.excludeNoise)
+      if (overrides?.start !== undefined) setLogBucketStart(overrides.start)
+      if (overrides?.end !== undefined) setLogBucketEnd(overrides.end)
+
+      setLogsLoading(true)
+      setLogsError(null)
+      try {
+        const params = new URLSearchParams()
+        if (nextNamespace) params.set("namespace", nextNamespace)
+        if (nextApp) params.set("app", nextApp)
+        if (nextPod) params.set("pod", nextPod)
+        if (nextLevel) params.set("level", nextLevel)
+        if (nextSearch.trim()) params.set("search", nextSearch.trim())
+        if (nextExcludeNoise) params.set("exclude_noise", "true")
+        if (nextStart !== null && nextEnd !== null) {
+          params.set("start", String(nextStart))
+          params.set("end", String(nextEnd))
+        }
+        params.set("range", rangeFilter)
+        params.set("limit", limitFilter)
+        params.set("direction", "backward")
+        const payload = await apiFetch<LogQueryResponse>(
+          `/plugins/observability/logs/query?${params.toString()}`,
+        )
+        setLogResult(payload)
+      } catch (err) {
+        setLogsError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        setLogsLoading(false)
+      }
+    },
+    [
+      appFilter,
+      copy.errorFallback,
+      excludeNoise,
+      levelFilter,
+      limitFilter,
+      logBucketEnd,
+      logBucketStart,
+      namespaceFilter,
+      podFilter,
+      rangeFilter,
+      searchFilter,
+    ],
+  )
 
   const loadMetrics = useCallback(async () => {
     setMetricsLoading(true)
@@ -228,6 +386,195 @@ export function ObservabilityPage(_props: PluginPageProps) {
     }
   }, [copy.errorFallback])
 
+  const loadTopConsumers = useCallback(async () => {
+    setTopConsumersLoading(true)
+    setTopConsumersError(null)
+    try {
+      const payload = await apiFetch<TopConsumersResponse>(
+        "/plugins/observability/metrics/top?limit=8",
+      )
+      setTopConsumers(payload)
+    } catch (err) {
+      setTopConsumersError(err instanceof Error ? err.message : copy.errorFallback)
+    } finally {
+      setTopConsumersLoading(false)
+    }
+  }, [copy.errorFallback])
+
+  const runPromqlExplore = useCallback(
+    async (
+      overrideQuery?: string,
+      overrideMode?: PromqlExploreMode,
+      overrideRange?: PromqlExploreRange,
+    ) => {
+      const targetQuery = (overrideQuery ?? promqlQuery).trim()
+      const targetMode = overrideMode ?? promqlMode
+      const targetRange = overrideRange ?? promqlRange
+      if (!targetQuery) {
+        setPromqlError(null)
+        return
+      }
+      const reqId = promqlReqRef.current + 1
+      promqlReqRef.current = reqId
+      setPromqlLoading(true)
+      setPromqlError(null)
+      try {
+        const params = new URLSearchParams({
+          query: targetQuery,
+          mode: targetMode,
+          range: targetRange,
+        })
+        const payload = await apiFetch<PromqlExploreResponse>(
+          `/plugins/observability/metrics/explore?${params.toString()}`,
+        )
+        if (promqlReqRef.current !== reqId) return
+        setPromqlResult(payload)
+      } catch (err) {
+        if (promqlReqRef.current !== reqId) return
+        setPromqlError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        if (promqlReqRef.current === reqId) {
+          setPromqlLoading(false)
+        }
+      }
+    },
+    [copy.errorFallback, promqlMode, promqlQuery, promqlRange],
+  )
+
+  const loadScrapeTargets = useCallback(async () => {
+    setScrapeTargetsLoading(true)
+    setScrapeTargetsError(null)
+    try {
+      const payload = await apiFetch<ScrapeTargetsResponse>("/plugins/observability/metrics/targets")
+      setScrapeTargets(payload)
+    } catch (err) {
+      setScrapeTargetsError(err instanceof Error ? err.message : copy.errorFallback)
+    } finally {
+      setScrapeTargetsLoading(false)
+    }
+  }, [copy.errorFallback])
+
+  const loadFlowMap = useCallback(
+    async (overrides?: {
+      namespace?: string
+      verdict?: FlowVerdictFilter
+      hideSystemNoise?: boolean
+    }) => {
+      const nextNs =
+        overrides?.namespace !== undefined ? overrides.namespace : flowNamespaceFilter
+      const nextVerdict =
+        overrides?.verdict !== undefined ? overrides.verdict : flowVerdictFilter
+      const nextHideNoise =
+        overrides?.hideSystemNoise !== undefined ? overrides.hideSystemNoise : flowHideSystemNoise
+
+      if (overrides?.namespace !== undefined) setFlowNamespaceFilter(overrides.namespace)
+      if (overrides?.verdict !== undefined) setFlowVerdictFilter(overrides.verdict)
+      if (overrides?.hideSystemNoise !== undefined) setFlowHideSystemNoise(overrides.hideSystemNoise)
+
+      setFlowMapLoading(true)
+      setFlowMapError(null)
+      try {
+        const params = new URLSearchParams()
+        if (nextNs) params.set("namespace", nextNs)
+        params.set("verdict", nextVerdict)
+        params.set("limit", "1500")
+        params.set("hide_system_noise", nextHideNoise ? "true" : "false")
+        const payload = await apiFetch<ServiceFlowMapResponse>(
+          `/plugins/observability/flows/map?${params.toString()}`,
+        )
+        setFlowMap(payload)
+      } catch (err) {
+        setFlowMapError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        setFlowMapLoading(false)
+      }
+    },
+    [copy.errorFallback, flowHideSystemNoise, flowNamespaceFilter, flowVerdictFilter],
+  )
+
+  const loadTraceServices = useCallback(async () => {
+    try {
+      const payload = await apiFetch<TraceServicesResponse>("/plugins/observability/traces/services")
+      setTraceServices(payload.services ?? [])
+    } catch {
+      // Service autocomplete is non-blocking.
+    }
+  }, [])
+
+  const searchTraces = useCallback(
+    async (overrideService?: string) => {
+      const targetService =
+        overrideService !== undefined ? overrideService : traceServiceFilter
+      setTracesLoading(true)
+      setTracesError(null)
+      try {
+        const params = new URLSearchParams()
+        if (targetService) params.set("service", targetService)
+        params.set("status", traceStatusFilter)
+        const parsedMin = Number(traceMinDurationMs)
+        if (traceMinDurationMs.trim() !== "" && Number.isFinite(parsedMin) && parsedMin >= 0) {
+          params.set("min_duration_ms", String(Math.floor(parsedMin)))
+        }
+        params.set("range", traceRangeFilter)
+        params.set("limit", "20")
+        const payload = await apiFetch<TraceSearchResponse>(
+          `/plugins/observability/traces/search?${params.toString()}`,
+        )
+        setTracesData(payload)
+      } catch (err) {
+        setTracesError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        setTracesLoading(false)
+      }
+    },
+    [
+      copy.errorFallback,
+      traceMinDurationMs,
+      traceRangeFilter,
+      traceServiceFilter,
+      traceStatusFilter,
+    ],
+  )
+
+  const loadTraceDetail = useCallback(
+    async (traceId: string) => {
+      const reqId = traceDetailReqRef.current + 1
+      traceDetailReqRef.current = reqId
+      setWaterfallLoading(true)
+      setWaterfallError(null)
+      try {
+        const payload = await apiFetch<TraceDetailResponse>(
+          `/plugins/observability/traces/${encodeURIComponent(traceId)}`,
+        )
+        if (traceDetailReqRef.current !== reqId) return
+        setWaterfallTrace(payload)
+      } catch (err) {
+        if (traceDetailReqRef.current !== reqId) return
+        setWaterfallError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        if (traceDetailReqRef.current === reqId) {
+          setWaterfallLoading(false)
+        }
+      }
+    },
+    [copy.errorFallback],
+  )
+
+  const inspectTrace = useCallback(
+    (traceId: string) => {
+      const normalized = traceId.trim()
+      if (!normalized) return
+      selectTab("traces")
+      setDirectTraceId(normalized)
+      setWaterfallTraceId(normalized)
+      setWaterfallTrace(null)
+      setWaterfallError(null)
+      setWaterfallOpen(true)
+      void loadTraceDetail(normalized)
+    },
+    [loadTraceDetail, selectTab],
+  )
+
   const loadAlerts = useCallback(async () => {
     setAlertsLoading(true)
     setAlertsError(null)
@@ -241,32 +588,123 @@ export function ObservabilityPage(_props: PluginPageProps) {
     }
   }, [copy.errorFallback])
 
-  const loadStatus = useCallback(async (bootstrapTabs = true) => {
-    setStatusLoading(true)
-    setStatusError(null)
+  const loadPrometheusRules = useCallback(async () => {
+    setRulesLoading(true)
+    setRulesError(null)
     try {
-      const payload = await apiFetch<ObservabilityStatusResponse>("/plugins/observability/status")
-      setStatus(payload)
-      if (bootstrapTabs) {
-        if (payload.loki.configured) {
-          void loadLokiLabels()
-          void runLogQuery()
-        }
-        if (payload.prometheus.configured) {
-          void loadMetrics()
-        }
-        if (payload.alertmanager.configured) {
-          void loadAlerts()
-        }
-      }
-      return payload
+      const payload = await apiFetch<PrometheusRulesResponse>("/plugins/observability/alerts/rules")
+      setRulesData(payload)
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : copy.errorFallback)
-      return null
+      setRulesError(err instanceof Error ? err.message : copy.errorFallback)
     } finally {
-      setStatusLoading(false)
+      setRulesLoading(false)
     }
-  }, [copy.errorFallback, loadAlerts, loadLokiLabels, loadMetrics, runLogQuery])
+  }, [copy.errorFallback])
+
+  const loadAlertCorrelation = useCallback(
+    async (alert: AlertItem) => {
+      setTriageLoading(true)
+      setTriageError(null)
+      try {
+        const params = new URLSearchParams()
+        if (alert.alertname) params.set("alertname", alert.alertname)
+        if (alert.fingerprint) params.set("fingerprint", alert.fingerprint)
+        const ns = alert.namespace || alert.labels?.namespace
+        if (ns) params.set("namespace", ns)
+        const pod = alert.labels?.pod || alert.labels?.pod_name
+        if (pod) params.set("pod", pod)
+        const jobName =
+          alert.labels?.job_name || alert.labels?.cronjob || alert.labels?.deployment
+        if (jobName) params.set("job_name", jobName)
+        const node =
+          alert.labels?.node
+          || alert.labels?.nodename
+          || alert.labels?.kubernetes_node
+          || alert.labels?.host
+        if (node) params.set("node", node)
+        const rawVmid = alert.labels?.vmid?.trim()
+        if (rawVmid && /^\d+$/.test(rawVmid)) params.set("vmid", rawVmid)
+        const app =
+          alert.labels?.app || alert.labels?.app_kubernetes_io_name || alert.labels?.argocd_app
+        if (app) params.set("app", app)
+        const payload = await apiFetch<AlertCorrelationResponse>(
+          `/plugins/observability/alerts/correlate?${params.toString()}`,
+        )
+        setTriageData(payload)
+      } catch (err) {
+        setTriageError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        setTriageLoading(false)
+      }
+    },
+    [copy.errorFallback],
+  )
+
+  const openTriageSheet = useCallback(
+    (alert: AlertItem) => {
+      setTriageAlert(alert)
+      setTriageData(null)
+      setTriageError(null)
+      setTriageOpen(true)
+      void loadAlertCorrelation(alert)
+    },
+    [loadAlertCorrelation],
+  )
+
+  const loadStatus = useCallback(
+    async (bootstrapTabs = true) => {
+      setStatusLoading(true)
+      setStatusError(null)
+      try {
+        const payload = await apiFetch<ObservabilityStatusResponse>("/plugins/observability/status")
+        setStatus(payload)
+        if (bootstrapTabs) {
+          if (payload.prometheus.configured) {
+            void loadMetrics()
+            void loadTopConsumers()
+            void runPromqlExplore(promqlQuery, promqlMode, promqlRange)
+            void loadScrapeTargets()
+            void loadPrometheusRules()
+          }
+          if (payload.loki.configured) {
+            void loadLokiLabels()
+            void runLogQuery()
+          }
+          if (payload.tempo?.configured) {
+            void loadTraceServices()
+            void searchTraces()
+          }
+          void loadFlowMap()
+          if (payload.alertmanager.configured) {
+            void loadAlerts()
+          }
+        }
+        return payload
+      } catch (err) {
+        setStatusError(err instanceof Error ? err.message : copy.errorFallback)
+        return null
+      } finally {
+        setStatusLoading(false)
+      }
+    },
+    [
+      copy.errorFallback,
+      loadAlerts,
+      loadFlowMap,
+      loadLokiLabels,
+      loadMetrics,
+      loadPrometheusRules,
+      loadScrapeTargets,
+      loadTopConsumers,
+      loadTraceServices,
+      promqlMode,
+      promqlQuery,
+      promqlRange,
+      runLogQuery,
+      runPromqlExplore,
+      searchTraces,
+    ],
+  )
 
   useEffect(() => {
     void loadStatus(true)
@@ -277,15 +715,49 @@ export function ObservabilityPage(_props: PluginPageProps) {
   const handleRefreshTab = useCallback(async () => {
     const latest = await loadStatus(false)
     const activeStatus = latest ?? status
-    if (tab === "logs" && activeStatus?.loki.configured) {
+    if (tab === "metrics" && activeStatus?.prometheus.configured) {
+      void loadMetrics()
+      void loadTopConsumers()
+      if (promqlQuery.trim()) {
+        void runPromqlExplore(promqlQuery, promqlMode, promqlRange)
+      }
+      void loadScrapeTargets()
+    } else if (tab === "logs" && activeStatus?.loki.configured) {
       void loadLokiLabels()
       void runLogQuery()
-    } else if (tab === "metrics" && activeStatus?.prometheus.configured) {
-      void loadMetrics()
-    } else if (tab === "alerts" && activeStatus?.alertmanager.configured) {
-      void loadAlerts()
+    } else if (tab === "traces") {
+      void loadFlowMap()
+      if (activeStatus?.tempo?.configured) {
+        void loadTraceServices()
+        void searchTraces()
+      }
+    } else if (tab === "alerts") {
+      if (activeStatus?.alertmanager.configured) {
+        void loadAlerts()
+      }
+      if (activeStatus?.prometheus.configured) {
+        void loadPrometheusRules()
+      }
     }
-  }, [loadAlerts, loadLokiLabels, loadMetrics, loadStatus, runLogQuery, status, tab])
+  }, [
+    loadAlerts,
+    loadFlowMap,
+    loadLokiLabels,
+    loadMetrics,
+    loadPrometheusRules,
+    loadScrapeTargets,
+    loadStatus,
+    loadTopConsumers,
+    loadTraceServices,
+    promqlMode,
+    promqlQuery,
+    promqlRange,
+    runLogQuery,
+    runPromqlExplore,
+    searchTraces,
+    status,
+    tab,
+  ])
 
   const openBlankSilenceSheet = useCallback(() => {
     setMatchers([{ name: "alertname", value: "", is_regex: false }])
@@ -406,203 +878,46 @@ export function ObservabilityPage(_props: PluginPageProps) {
     }
   }, [copy.auditRecorded, loadAlerts, pendingAction])
 
-  const logLines = useMemo<LogLine[]>(() => {
-    if (!logResult) return []
-    return logResult.entries.map((entry, idx) => ({
-      id: `${entry.timestamp}-${idx}`,
-      timestamp: entry.timestamp,
-      level: entry.labels?.level || entry.labels?.severity,
-      source: entry.labels?.pod || entry.labels?.app || entry.labels?.namespace,
-      message: entry.line,
-    }))
-  }, [logResult])
+  const jumpToLogsWithFilters = useCallback(
+    (nextOverrides: LogsFilterOverrides) => {
+      selectTab("logs")
+      if (status?.loki.configured) {
+        void runLogQuery(nextOverrides)
+      } else {
+        setNamespaceFilter(nextOverrides.namespace ?? "")
+        setAppFilter(nextOverrides.app ?? "")
+        setPodFilter(nextOverrides.pod ?? "")
+        setLevelFilter(nextOverrides.level ?? "")
+        setSearchFilter(nextOverrides.search ?? "")
+        setLogBucketStart(nextOverrides.start ?? null)
+        setLogBucketEnd(nextOverrides.end ?? null)
+      }
+    },
+    [runLogQuery, selectTab, status?.loki.configured],
+  )
 
   const allAlerts = useMemo(() => alertsData?.alerts ?? [], [alertsData])
-  const metaCount = useMemo(
-    () => alertsData?.meta_count ?? allAlerts.filter(isMetaAlert).length,
-    [alertsData?.meta_count, allAlerts],
-  )
-  const visibleAlerts = useMemo(
-    () => (showMetaAlerts ? allAlerts : allAlerts.filter((a) => !isMetaAlert(a))),
-    [allAlerts, showMetaAlerts],
-  )
-  const firingCount = useMemo(
-    () => alertsData?.firing_count ?? allAlerts.filter((a) => !isMetaAlert(a) && a.state === "active").length,
-    [alertsData?.firing_count, allAlerts],
-  )
+  const nonMetaActiveAlertsCount = useMemo(() => {
+    if (allAlerts.length > 0) {
+      return allAlerts.filter(
+        (a) =>
+          !isMetaAlert(a)
+          && a.state.trim().toLowerCase() === "active"
+          && (a.silenced_by ?? []).length === 0,
+      ).length
+    }
+    return alertsData?.firing_count ?? 0
+  }, [alertsData?.firing_count, allAlerts])
 
-  const alertColumns = useMemo<DataTableColumn<AlertItem>[]>(
-    () => [
-      {
-        id: "alertname",
-        header: copy.colAlertName,
-        minWidth: "11rem",
-        truncate: true,
-        accessor: (row) => row.alertname,
-        cell: (row) => (
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="truncate font-medium text-ink">{row.alertname}</span>
-            {isMetaAlert(row) ? <Badge tone="neutral">{copy.systemTag}</Badge> : null}
-          </div>
-        ),
-      },
-      {
-        id: "severity",
-        header: copy.colSeverity,
-        width: "6.5rem",
-        nowrap: true,
-        accessor: (row) => row.severity,
-        cell: (row) => {
-          const resolved = resolveSeverityStatus(row.severity, copy)
-          return <Status value={row.severity} tone={resolved.tone} label={resolved.label} />
-        },
-      },
-      {
-        id: "namespace",
-        header: copy.colNamespace,
-        width: "8rem",
-        nowrap: true,
-        hideBelow: "md",
-        accessor: (row) => row.namespace,
-        cell: (row) => <span className="font-mono text-xs text-muted">{row.namespace || "cluster"}</span>,
-      },
-      {
-        id: "state",
-        header: copy.colState,
-        width: "6.5rem",
-        nowrap: true,
-        accessor: (row) => row.state,
-        cell: (row) => <Status value={row.state} tone={isMetaAlert(row) ? "neutral" : undefined} />,
-      },
-      {
-        id: "summary",
-        header: copy.colSummary,
-        minWidth: "13rem",
-        truncate: true,
-        hideBelow: "lg",
-        accessor: (row) => row.summary,
-        cell: (row) => <span className="text-xs text-muted">{row.summary || "—"}</span>,
-      },
-      {
-        id: "starts_at",
-        header: copy.colStartsAt,
-        width: "7rem",
-        nowrap: true,
-        numeric: true,
-        hideBelow: "sm",
-        accessor: (row) => row.starts_at,
-        cell: (row) => <RelativeTime value={row.starts_at} className="text-xs text-muted" />,
-      },
-      {
-        id: "actions",
-        header: copy.colActions,
-        width: "4rem",
-        align: "right",
-        nowrap: true,
-        sticky: "right",
-        cell: (row) => (
-          <RowActions
-            inline={[
-              {
-                id: "silence",
-                label: copy.silenceAction,
-                icon: <BellOff className="h-3.5 w-3.5" aria-hidden="true" />,
-                disabled: Boolean(alertsData?.read_only),
-                onClick: () => openSilenceFromAlert(row),
-              },
-            ]}
-          />
-        ),
-      },
-    ],
-    [alertsData?.read_only, copy, openSilenceFromAlert],
-  )
+  const allRules = useMemo(() => rulesData?.rules ?? [], [rulesData])
+  const nonMetaFiringRulesCount = useMemo(() => {
+    if (allRules.length > 0) {
+      return allRules.filter((r) => !isMetaRule(r) && r.state === "firing").length
+    }
+    return rulesData?.firing_count ?? 0
+  }, [allRules, rulesData?.firing_count])
 
-  const silenceColumns = useMemo<DataTableColumn<SilenceItem>[]>(
-    () => [
-      {
-        id: "matchers",
-        header: copy.colMatchers,
-        minWidth: "12rem",
-        accessor: (row) => row.matchers.map((m) => `${m.name}=${m.value}`).join(", "),
-        cell: (row) => (
-          <div className="flex flex-wrap gap-1">
-            {row.matchers.map((m, idx) => (
-              <span
-                key={`${m.name}-${idx}`}
-                className="rounded border border-line bg-panel-inset px-1.5 py-0.5 font-mono text-[11px] text-ink whitespace-nowrap"
-              >
-                {m.name}
-                {m.is_regex ? "=~" : "="}
-                {m.value}
-              </span>
-            ))}
-          </div>
-        ),
-      },
-      {
-        id: "created_by",
-        header: copy.colCreatedBy,
-        width: "7.5rem",
-        nowrap: true,
-        hideBelow: "md",
-        accessor: (row) => row.created_by,
-        cell: (row) => <span className="text-xs text-ink">{row.created_by}</span>,
-      },
-      {
-        id: "comment",
-        header: copy.colComment,
-        minWidth: "10rem",
-        truncate: true,
-        hideBelow: "lg",
-        accessor: (row) => row.comment,
-        cell: (row) => <span className="text-xs text-muted">{row.comment || "—"}</span>,
-      },
-      {
-        id: "ends_at",
-        header: copy.colEndsAt,
-        width: "7rem",
-        nowrap: true,
-        numeric: true,
-        accessor: (row) => row.ends_at,
-        cell: (row) => <RelativeTime value={row.ends_at} className="text-xs text-muted" />,
-      },
-      {
-        id: "state",
-        header: copy.colState,
-        width: "6.5rem",
-        nowrap: true,
-        accessor: (row) => row.state,
-        cell: (row) => {
-          const resolved = resolveSilenceStatus(row.state, copy)
-          return <Status value={row.state} tone={resolved.tone} label={resolved.label} />
-        },
-      },
-      {
-        id: "actions",
-        header: copy.colActions,
-        width: "4rem",
-        align: "right",
-        nowrap: true,
-        sticky: "right",
-        cell: (row) => (
-          <RowActions
-            inline={[
-              {
-                id: "expire",
-                label: copy.expireAction,
-                icon: <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />,
-                tone: "danger",
-                disabled: Boolean(alertsData?.read_only) || row.state === "expired",
-                onClick: () => void previewExpireSilence(row.id),
-              },
-            ]}
-          />
-        ),
-      },
-    ],
-    [alertsData?.read_only, copy, previewExpireSilence],
-  )
+  const alertsTabHasDot = nonMetaActiveAlertsCount > 0 || nonMetaFiringRulesCount > 0
 
   if (statusLoading && !status) {
     return <StatePanel kind="loading" title={copy.loadingTitle} />
@@ -622,6 +937,8 @@ export function ObservabilityPage(_props: PluginPageProps) {
   const backends: Array<{ name: string; health: BackendHealth }> = [
     { name: "Prometheus", health: status?.prometheus ?? { configured: false, healthy: false } },
     { name: "Loki", health: status?.loki ?? { configured: false, healthy: false } },
+    { name: "Tempo", health: status?.tempo ?? { configured: false, healthy: false } },
+    { name: "Hubble", health: status?.hubble ?? { configured: false, healthy: false } },
     { name: "Alertmanager", health: status?.alertmanager ?? { configured: false, healthy: false } },
   ]
 
@@ -714,12 +1031,18 @@ export function ObservabilityPage(_props: PluginPageProps) {
         </div>
       ) : null}
 
-      <div className="flex items-center gap-1 border-b border-line" role="tablist">
+      <div className="flex items-center gap-1 overflow-x-auto border-b border-line" role="tablist">
         {(
           [
-            { id: "logs", label: copy.tabLogs, icon: FileSearch, hasDot: false },
             { id: "metrics", label: copy.tabMetrics, icon: LineChart, hasDot: false },
-            { id: "alerts", label: copy.tabAlerts, icon: BellOff, hasDot: firingCount > 0 },
+            { id: "logs", label: copy.tabLogs, icon: FileSearch, hasDot: false },
+            { id: "traces", label: copy.tabTraces, icon: GitBranch, hasDot: false },
+            {
+              id: "alerts",
+              label: copy.tabAlertsRules,
+              icon: BellOff,
+              hasDot: alertsTabHasDot,
+            },
           ] as const
         ).map(({ id, label, icon: Icon, hasDot }) => {
           const active = tab === id
@@ -729,8 +1052,8 @@ export function ObservabilityPage(_props: PluginPageProps) {
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setTab(id)}
-              className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              onClick={() => selectTab(id)}
+              className={`-mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
                 active
                   ? "border-accent text-ink"
                   : "border-transparent text-muted hover:text-ink"
@@ -744,267 +1067,229 @@ export function ObservabilityPage(_props: PluginPageProps) {
         })}
       </div>
 
-      {tab === "logs" ? (
-        !status?.loki.configured ? (
-          <StatePanel kind="empty" title={copy.lokiUnconfiguredTitle} description={copy.lokiUnconfiguredDesc} />
+      {tab === "metrics" ? (
+        !status?.prometheus.configured || (metrics && !metrics.configured) ? (
+          <StatePanel kind="empty" title={copy.promUnconfiguredTitle} description={copy.promUnconfiguredDesc} />
         ) : (
-          <div className="space-y-3">
-            <form
-              className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel p-2.5 shadow-panel"
-              onSubmit={(e) => {
-                e.preventDefault()
-                void runLogQuery()
+          <div className="space-y-4">
+            {metricsError ? (
+              <StatePanel kind="error" title={copy.errorTitle} description={metricsError} onRetry={loadMetrics} />
+            ) : metricsLoading && !metrics ? (
+              <StatePanel kind="loading" title={copy.loadingTitle} />
+            ) : (metrics?.cards ?? []).length === 0 ? (
+              <StatePanel kind="empty" title={copy.metricsEmptyTitle} />
+            ) : (
+              <StatGrid data-testid="metrics-cards-grid">
+                {(metrics?.cards ?? []).map((card) => {
+                  const label = localizeMetricLabel(card, locale)
+                  return (
+                    <StatTile
+                      key={card.id}
+                      label={label}
+                      value={card.value}
+                      tone={metricTileTone(card.tone)}
+                      detail={formatSeriesRange(card, copy.seriesMin, copy.seriesMax)}
+                      chart={
+                        <Sparkline
+                          values={card.series.map((p) => p.value)}
+                          color={metricSparklineColor(card.tone)}
+                          label={label}
+                          width={108}
+                          height={32}
+                        />
+                      }
+                    />
+                  )
+                })}
+              </StatGrid>
+            )}
+
+            <TopConsumersGrid
+              copy={copy}
+              data={topConsumers}
+              loading={topConsumersLoading}
+              error={topConsumersError}
+              onRetry={() => void loadTopConsumers()}
+            />
+
+            <PromqlExplorerPanel
+              copy={copy}
+              query={promqlQuery}
+              mode={promqlMode}
+              range={promqlRange}
+              result={promqlResult}
+              loading={promqlLoading}
+              error={promqlError}
+              onQueryChange={setPromqlQuery}
+              onModeChange={(nextMode) => {
+                setPromqlMode(nextMode)
+                if (promqlQuery.trim()) {
+                  void runPromqlExplore(promqlQuery, nextMode, promqlRange)
+                }
               }}
-            >
-              {[
-                {
-                  label: copy.labelNamespace,
-                  value: namespaceFilter,
-                  onChange: setNamespaceFilter,
-                  options: labelValues.namespace,
-                },
-                {
-                  label: copy.labelApp,
-                  value: appFilter,
-                  onChange: setAppFilter,
-                  options: labelValues.app,
-                },
-                {
-                  label: copy.labelPod,
-                  value: podFilter,
-                  onChange: setPodFilter,
-                  options: labelValues.pod,
-                },
-                {
-                  label: copy.labelLevel,
-                  value: levelFilter,
-                  onChange: setLevelFilter,
-                  options: ["error", "warn", "info", "debug"],
-                },
-              ].map((item) => (
-                <div
-                  key={item.label}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel-inset px-2 text-xs"
-                >
-                  <span className="shrink-0 text-[11px] text-muted">{item.label}</span>
-                  <select
-                    aria-label={item.label}
-                    value={item.value}
-                    onChange={(e) => item.onChange(e.target.value)}
-                    className="max-w-[9rem] bg-transparent text-xs text-ink focus:outline-none"
-                  >
-                    <option value="">{copy.allValues}</option>
-                    {item.options.map((v) => (
-                      <option key={v} value={v}>
-                        {v}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ))}
+              onRangeChange={(nextRange) => {
+                setPromqlRange(nextRange)
+                if (promqlQuery.trim()) {
+                  void runPromqlExplore(promqlQuery, promqlMode, nextRange)
+                }
+              }}
+              onExecute={(overrideQuery, overrideMode, overrideRange) => {
+                void runPromqlExplore(overrideQuery, overrideMode, overrideRange)
+              }}
+            />
 
-              <div className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel-inset px-2 text-xs">
-                <span className="shrink-0 text-[11px] text-muted">{copy.labelRange}</span>
-                <select
-                  aria-label={copy.labelRange}
-                  value={rangeFilter}
-                  onChange={(e) => setRangeFilter(e.target.value)}
-                  className="bg-transparent text-xs tabular-nums text-ink focus:outline-none"
-                >
-                  {["15m", "1h", "6h", "24h", "7d"].map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel-inset px-2 text-xs">
-                <span className="shrink-0 text-[11px] text-muted">{copy.labelLimit}</span>
-                <select
-                  aria-label={copy.labelLimit}
-                  value={limitFilter}
-                  onChange={(e) => setLimitFilter(e.target.value)}
-                  className="bg-transparent text-xs tabular-nums text-ink focus:outline-none"
-                >
-                  {["100", "200", "500"].map((l) => (
-                    <option key={l} value={l}>
-                      {l}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <input
-                type="text"
-                aria-label={copy.labelSearch}
-                value={searchFilter}
-                onChange={(e) => setSearchFilter(e.target.value)}
-                placeholder={copy.searchPlaceholder}
-                className="h-8 min-w-[10rem] flex-1 rounded-md border border-line bg-panel-inset px-2.5 text-xs text-ink placeholder:text-muted focus:border-accent focus:outline-none"
-              />
-
-              <Button type="submit" variant="primary" size="small" disabled={logsLoading}>
-                {copy.runQuery}
-              </Button>
-            </form>
-
-            {logResult?.query ? (
-              <div
-                data-testid="generated-logql"
-                className="flex items-center gap-2 rounded-md border border-line bg-panel-inset px-3 py-1.5 text-xs"
-              >
-                <span className="shrink-0 font-medium text-muted">{copy.generatedLogql}</span>
-                <code className="truncate font-mono text-ink" title={logResult.query}>
-                  {logResult.query}
-                </code>
-              </div>
-            ) : null}
-
-            <LogViewer
-              title={copy.logViewerTitle}
-              lines={logLines}
-              loading={logsLoading}
-              error={logsError}
-              emptyMessage={copy.logsEmpty}
-              defaultShowTimestamps
-              defaultWrap
-              downloadFileName="observability-loki.log"
+            <ScrapeTargetsPanel
+              copy={copy}
+              data={scrapeTargets}
+              loading={scrapeTargetsLoading}
+              error={scrapeTargetsError}
+              onRetry={() => void loadScrapeTargets()}
             />
           </div>
         )
       ) : null}
 
-      {tab === "metrics" ? (
-        !status?.prometheus.configured || (metrics && !metrics.configured) ? (
-          <StatePanel kind="empty" title={copy.promUnconfiguredTitle} description={copy.promUnconfiguredDesc} />
-        ) : metricsError ? (
-          <StatePanel kind="error" title={copy.errorTitle} description={metricsError} onRetry={loadMetrics} />
-        ) : metricsLoading && !metrics ? (
-          <StatePanel kind="loading" title={copy.loadingTitle} />
-        ) : (metrics?.cards ?? []).length === 0 ? (
-          <StatePanel kind="empty" title={copy.metricsEmptyTitle} />
+      {tab === "logs" ? (
+        !status?.loki.configured ? (
+          <StatePanel kind="empty" title={copy.lokiUnconfiguredTitle} description={copy.lokiUnconfiguredDesc} />
         ) : (
-          <StatGrid data-testid="metrics-cards-grid">
-            {(metrics?.cards ?? []).map((card) => {
-              const label = localizeMetricLabel(card, locale)
-              return (
-                <StatTile
-                  key={card.id}
-                  label={label}
-                  value={card.value}
-                  tone={metricTileTone(card.tone)}
-                  detail={formatSeriesRange(card, copy.seriesMin, copy.seriesMax)}
-                  chart={
-                    <Sparkline
-                      values={card.series.map((p) => p.value)}
-                      color={metricSparklineColor(card.tone)}
-                      label={label}
-                      width={108}
-                      height={32}
-                    />
-                  }
-                />
-              )
-            })}
-          </StatGrid>
+          <LogsExplorerPanel
+            copy={copy}
+            labelValues={labelValues}
+            namespaceFilter={namespaceFilter}
+            appFilter={appFilter}
+            podFilter={podFilter}
+            levelFilter={levelFilter}
+            rangeFilter={rangeFilter}
+            limitFilter={limitFilter}
+            searchFilter={searchFilter}
+            excludeNoise={excludeNoise}
+            bucketStart={logBucketStart}
+            bucketEnd={logBucketEnd}
+            logResult={logResult}
+            loading={logsLoading}
+            error={logsError}
+            onNamespaceChange={setNamespaceFilter}
+            onAppChange={setAppFilter}
+            onPodChange={setPodFilter}
+            onLevelChange={setLevelFilter}
+            onRangeChange={(nextRange) => {
+              setRangeFilter(nextRange)
+              setLogBucketStart(null)
+              setLogBucketEnd(null)
+            }}
+            onLimitChange={setLimitFilter}
+            onSearchChange={setSearchFilter}
+            onExcludeNoiseChange={setExcludeNoise}
+            onRunQuery={(overrides) => void runLogQuery(overrides)}
+            onInspectTrace={inspectTrace}
+          />
         )
+      ) : null}
+
+      {tab === "traces" ? (
+        <ServiceFlowMapPanel
+          copy={copy}
+          flowMap={flowMap}
+          loading={flowMapLoading}
+          error={flowMapError}
+          namespaceFilter={flowNamespaceFilter}
+          verdictFilter={flowVerdictFilter}
+          hideSystemNoise={flowHideSystemNoise}
+          onNamespaceChange={(ns) => {
+            void loadFlowMap({ namespace: ns })
+          }}
+          onVerdictFilterChange={(verdict) => {
+            void loadFlowMap({ verdict })
+          }}
+          onHideSystemNoiseChange={(hide) => {
+            void loadFlowMap({ hideSystemNoise: hide })
+          }}
+          onRetry={() => void loadFlowMap()}
+          onJumpToLogs={({ namespace, app, pod }) => {
+            jumpToLogsWithFilters({
+              namespace: namespace ?? "",
+              app: pod ? "" : (app ?? ""),
+              pod: pod ?? "",
+              level: "",
+              search: "",
+              start: null,
+              end: null,
+            })
+          }}
+          tempoConfigured={Boolean(status?.tempo?.configured)}
+          traceServices={traceServices}
+          traceServiceFilter={traceServiceFilter}
+          traceStatusFilter={traceStatusFilter}
+          traceMinDurationMs={traceMinDurationMs}
+          traceRangeFilter={traceRangeFilter}
+          directTraceId={directTraceId}
+          tracesData={tracesData}
+          tracesLoading={tracesLoading}
+          tracesError={tracesError}
+          onTraceServiceChange={setTraceServiceFilter}
+          onTraceStatusChange={setTraceStatusFilter}
+          onTraceMinDurationChange={setTraceMinDurationMs}
+          onTraceRangeChange={setTraceRangeFilter}
+          onDirectTraceIdChange={setDirectTraceId}
+          onSearchTraces={(overrideService) => void searchTraces(overrideService)}
+          onInspectTrace={inspectTrace}
+        />
       ) : null}
 
       {tab === "alerts" ? (
-        !status?.alertmanager.configured || (alertsData && !alertsData.configured) ? (
-          <StatePanel kind="empty" title={copy.amUnconfiguredTitle} description={copy.amUnconfiguredDesc} />
-        ) : alertsError && !alertsData ? (
-          <StatePanel kind="error" title={copy.errorTitle} description={alertsError} onRetry={loadAlerts} />
-        ) : (
-          <div className="space-y-5">
-            {alertsError ? (
-              <p role="alert" className="rounded-lg border border-danger/25 bg-danger-soft px-3.5 py-2 text-xs text-danger-ink">
-                {alertsError}
-              </p>
-            ) : null}
-
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-ink">{copy.alertsHeading}</h2>
-                {alertsData?.read_only ? <Badge tone="warning">{copy.readOnlyBadge}</Badge> : null}
-              </div>
-
-              <DataTable
-                columns={alertColumns}
-                rows={visibleAlerts}
-                rowKey={(r) => r.fingerprint || `${r.alertname}:${r.starts_at}`}
-                density="compact"
-                searchable
-                searchPlaceholder={copy.searchAlertsPlaceholder}
-                toolbar={
-                  metaCount > 0 ? (
-                    <Button
-                      type="button"
-                      variant={showMetaAlerts ? "secondary" : "ghost"}
-                      size="small"
-                      aria-pressed={showMetaAlerts}
-                      onClick={() => setShowMetaAlerts((prev) => !prev)}
-                      className="h-7 whitespace-nowrap border border-line text-xs"
-                    >
-                      {copy.showSystemAlerts.replace("{count}", String(metaCount))}
-                    </Button>
-                  ) : undefined
-                }
-                loading={alertsLoading}
-                emptyTitle={copy.noAlertsTitle}
-                data-testid="alerts-table"
-              />
-            </div>
-
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-ink">{copy.silencesHeading}</h2>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="small"
-                  disabled={Boolean(alertsData?.read_only)}
-                  onClick={openBlankSilenceSheet}
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  {copy.newSilenceBtn}
-                </Button>
-              </div>
-
-              {(alertsData?.silences ?? []).length === 0 && !alertsLoading ? (
-                <StatePanel
-                  kind="empty"
-                  title={copy.noSilencesTitle}
-                  className="min-h-[8rem] py-5"
-                  action={
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="small"
-                      disabled={Boolean(alertsData?.read_only)}
-                      onClick={openBlankSilenceSheet}
-                    >
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      {copy.newSilenceBtn}
-                    </Button>
-                  }
-                />
-              ) : (
-                <DataTable
-                  columns={silenceColumns}
-                  rows={alertsData?.silences ?? []}
-                  rowKey={(r) => r.id}
-                  density="compact"
-                  loading={alertsLoading}
-                  emptyTitle={copy.noSilencesTitle}
-                  data-testid="silences-table"
-                />
-              )}
-            </div>
-          </div>
-        )
+        <AlertsAndRulesPanel
+          copy={copy}
+          alertsConfigured={Boolean(status?.alertmanager.configured)}
+          alertsData={alertsData}
+          alertsLoading={alertsLoading}
+          alertsError={alertsError}
+          showMetaAlerts={showMetaAlerts}
+          onToggleMetaAlerts={() => setShowMetaAlerts((prev) => !prev)}
+          onRetryAlerts={() => void loadAlerts()}
+          onOpenTriage={openTriageSheet}
+          onOpenSilenceFromAlert={openSilenceFromAlert}
+          onOpenBlankSilence={openBlankSilenceSheet}
+          onExpireSilence={(silenceId) => void previewExpireSilence(silenceId)}
+          rulesConfigured={Boolean(status?.prometheus.configured)}
+          rulesData={rulesData}
+          rulesLoading={rulesLoading}
+          rulesError={rulesError}
+          onRetryRules={() => void loadPrometheusRules()}
+          onRunRulePromql={(expr) => {
+            if (!expr.trim()) return
+            setPromqlQuery(expr)
+            setPromqlMode("range")
+            selectTab("metrics")
+            void runPromqlExplore(expr, "range", promqlRange)
+          }}
+        />
       ) : null}
+
+      <TraceWaterfallSheet
+        open={waterfallOpen}
+        traceId={waterfallTraceId}
+        trace={waterfallTrace}
+        loading={waterfallLoading}
+        error={waterfallError}
+        copy={copy}
+        onClose={() => setWaterfallOpen(false)}
+        onRetry={() => {
+          if (waterfallTraceId) void loadTraceDetail(waterfallTraceId)
+        }}
+        onViewCorrelatedLogs={({ namespace, pod, traceId }) => {
+          setWaterfallOpen(false)
+          jumpToLogsWithFilters({
+            namespace: namespace ?? "",
+            app: "",
+            pod: pod ?? "",
+            level: "",
+            search: traceId,
+            start: null,
+            end: null,
+          })
+        }}
+      />
 
       <Sheet
         open={silenceSheetOpen}
@@ -1129,6 +1414,21 @@ export function ObservabilityPage(_props: PluginPageProps) {
           </div>
         </div>
       </Sheet>
+
+      <AlertTriageSheet
+        open={triageOpen}
+        alert={triageAlert}
+        readOnly={Boolean(alertsData?.read_only)}
+        correlation={triageData}
+        loading={triageLoading}
+        error={triageError}
+        copy={copy}
+        onClose={() => setTriageOpen(false)}
+        onRetry={() => {
+          if (triageAlert) void loadAlertCorrelation(triageAlert)
+        }}
+        onSilenceAlert={openSilenceFromAlert}
+      />
 
       <ConfirmActionDialog
         open={pendingAction !== null}

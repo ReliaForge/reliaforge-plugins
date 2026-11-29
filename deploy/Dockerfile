@@ -42,8 +42,10 @@ COPY --from=plugins-ui-builder /build/reliaforge-plugins/src/reliaforge_plugins/
 COPY --from=frontend-builder /build/reliaforge-frontend/dist/ /app/console/
 
 RUN pip install --no-cache-dir /tmp/src/reliaforge-backend "/tmp/src/reliaforge-plugins[all]" \
+ && mkdir -p /app/examples /var/lib/reliaforge \
+ && cp -r /tmp/src/reliaforge-plugins/examples/runbooks /app/examples/runbooks \
+ && find /app/examples/runbooks -type d -name __pycache__ -prune -exec rm -rf {} + \
  && rm -rf /tmp/src \
- && mkdir -p /var/lib/reliaforge \
  && chown -R reliaforge:reliaforge /app /var/lib/reliaforge
 
 USER reliaforge

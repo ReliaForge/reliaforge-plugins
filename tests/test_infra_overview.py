@@ -281,6 +281,9 @@ def test_infra_overview_with_zero_optional_providers(monkeypatch: pytest.MonkeyP
             "out_of_sync": 0,
             "degraded": 0,
         }
+        assert body["docker"] is None
+        assert body["edge_health"] is None
+        assert body["storage_backup"] is None
         assert body["recent_audit"] == []
         assert body["catalog"][0]["status"] == "unknown"
         assert body["catalog"][0]["proxmox_vmid"] is None
@@ -1067,7 +1070,7 @@ def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
 
             attention_by_id = {item["id"]: item for item in snap["attention_items"]}
             assert "alert:fp-real" in attention_by_id
-            assert attention_by_id["alert:fp-real"]["route"] == "/p/observability"
+            assert attention_by_id["alert:fp-real"]["route"] == "/p/observability?tab=alerts"
             assert "alert:fp-watchdog" not in attention_by_id
             assert "alert:fp-inhibitor" not in attention_by_id
             assert "k8s-pod:default/pod-stale" not in attention_by_id
@@ -1075,6 +1078,10 @@ def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
             assert "k8s-pod:default/pod-healthy" not in attention_by_id
             assert attention_by_id["k8s-pod:default/pod-crash"]["severity"] == "danger"
             assert attention_by_id["k8s-pod:default/pod-crash"]["detail"] == "CrashLoopBackOff"
+            assert (
+                attention_by_id["k8s-pod:default/pod-crash"]["route"]
+                == "/p/kubernetes?tab=pods&ns=default&q=pod-crash"
+            )
             assert attention_by_id["k8s-pod:default/pod-pull"]["severity"] == "danger"
             assert attention_by_id["k8s-pod:default/pod-pull"]["kind"] == "pod_unhealthy"
             assert attention_by_id["k8s-pod:default/pod-pull"]["detail"] == "ImagePullBackOff"
@@ -1082,12 +1089,612 @@ def test_infra_overview_cockpit_metrics_catalog_vmid_topology_and_attention(
             assert attention_by_id["k8s-pod:default/pod-recent-1"]["count"] == 8
             assert attention_by_id["k8s-pod:default/pod-recent-1"]["detail"] == "8 restarts"
             assert attention_by_id["k8s-pod:default/pod-recent-2"]["severity"] == "warning"
-            assert attention_by_id["k8s-pod:default/pod-recent-2"]["route"] == "/p/kubernetes"
+            assert (
+                attention_by_id["k8s-pod:default/pod-recent-2"]["route"]
+                == "/p/kubernetes?tab=pods&ns=default&q=pod-recent-2"
+            )
             assert all("(Running)" not in item["detail"] for item in snap["attention_items"])
             assert "argocd-app:media-stack" in attention_by_id
-            assert attention_by_id["argocd-app:media-stack"]["route"] == "/p/gitops_argocd"
+            assert (
+                attention_by_id["argocd-app:media-stack"]["route"]
+                == "/p/gitops_argocd?app=media-stack"
+            )
             assert "pve-mem:pve" in attention_by_id
-            assert attention_by_id["pve-mem:pve"]["route"] == "/p/proxmox"
+            assert attention_by_id["pve-mem:pve"]["route"] == "/p/proxmox?node=pve"
             assert "pve-storage:pve/local-lvm" in attention_by_id
-            assert attention_by_id["pve-storage:pve/local-lvm"]["route"] == "/p/proxmox"
+            assert attention_by_id["pve-storage:pve/local-lvm"]["route"] == "/p/proxmox?node=pve"
             assert "pve-storage:pve/archive" not in attention_by_id
+
+
+def _write_optional_domain_stub(
+    root: Path,
+    *,
+    plugin_id: str,
+    capability: str,
+    body: str,
+) -> None:
+    plugin_dir = root / plugin_id
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "id": plugin_id,
+                "name": f"Stub {plugin_id}",
+                "version": "1.0.0",
+                "description": "Stub optional domain provider for infra_overview tests.",
+                "api_version": "v1",
+                "entrypoint": "plugin:Plugin",
+                "dependencies": [],
+                "capabilities": [capability],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (plugin_dir / "__init__.py").write_text("", encoding="utf-8")
+    (plugin_dir / "plugin.py").write_text(body, encoding="utf-8")
+
+
+def _domain_stub_body(
+    capability: str,
+    summary_expr: str,
+    *,
+    delay: float = 0.0,
+    fail: bool = False,
+) -> str:
+    return (
+        "import asyncio\n"
+        "from reliaforge.plugins.contract import BasePlugin, HealthStatus, PluginHealth\n"
+        "class _StubSummaryProvider:\n"
+        "    async def get_summary(self):\n"
+        f"        if {delay} > 0:\n"
+        f"            await asyncio.sleep({delay})\n"
+        f"        if {fail}:\n"
+        "            raise RuntimeError('stub domain failure')\n"
+        f"        return {summary_expr}\n"
+        "class Plugin(BasePlugin):\n"
+        "    async def _on_initialize(self) -> None:\n"
+        f"        self.context.register_service({capability!r}, _StubSummaryProvider())\n"
+        "    async def _on_start(self) -> None: return None\n"
+        "    async def _on_stop(self) -> None: return None\n"
+        "    def _on_health_check(self) -> PluginHealth:\n"
+        "        return PluginHealth(status=HealthStatus.HEALTHY)\n"
+    )
+
+
+def test_infra_overview_aggregates_docker_edge_and_storage_healthy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _configure_overview_env(monkeypatch)
+    isolated_root = tmp_path / "domain_healthy_plugins"
+    isolated_root.mkdir()
+    shutil.copytree(
+        PLUGINS_ROOT / "infra_overview",
+        isolated_root / "infra_overview",
+        ignore=shutil.ignore_patterns("ui"),
+    )
+    _write_optional_domain_stub(
+        isolated_root,
+        plugin_id="docker_compose",
+        capability="docker.inventory",
+        body=_domain_stub_body(
+            "docker.inventory",
+            repr(
+                {
+                    "configured": True,
+                    "read_only": True,
+                    "stacks_total": 2,
+                    "stacks_healthy": 2,
+                    "containers_total": 5,
+                    "containers_running": 5,
+                    "containers_unhealthy": 0,
+                    "containers_exited": 0,
+                    "issues": [],
+                }
+            ),
+        ),
+    )
+    _write_optional_domain_stub(
+        isolated_root,
+        plugin_id="edge_health",
+        capability="edge.health",
+        body=_domain_stub_body(
+            "edge.health",
+            repr(
+                {
+                    "configured": True,
+                    "targets_total": 4,
+                    "targets_healthy": 4,
+                    "targets_degraded": 0,
+                    "targets_down": 0,
+                    "certs_total": 2,
+                    "certs_expiring_soon": 0,
+                    "certs_expired": 0,
+                    "dns_total": 2,
+                    "dns_failing": 0,
+                    "min_cert_days_remaining": 42,
+                    "issues": [],
+                }
+            ),
+        ),
+    )
+    _write_optional_domain_stub(
+        isolated_root,
+        plugin_id="storage_backup",
+        capability="storage.backup",
+        body=_domain_stub_body(
+            "storage.backup",
+            repr(
+                {
+                    "configured": True,
+                    "mounts_total": 2,
+                    "mounts_healthy": 2,
+                    "mounts_unhealthy": 0,
+                    "pools_total": 1,
+                    "pools_degraded": 0,
+                    "backups_total": 3,
+                    "backups_fresh": 3,
+                    "backups_stale": 0,
+                    "backups_failed": 0,
+                    "issues": [],
+                }
+            ),
+        ),
+    )
+    settings = AppSettings(
+        environment="test",
+        host="127.0.0.1",
+        auth_mode="development",
+        plugin_paths=str(isolated_root),
+        plugin_entry_points=False,
+        enabled_plugins=["infra_overview", "docker_compose", "edge_health", "storage_backup"],
+    )
+    with TestClient(create_app(settings)) as client:
+        res = client.get("/api/v1/plugins/infra_overview/snapshot")
+        assert res.status_code == 200
+        body = res.json()
+        providers = {p["id"]: p for p in body["providers"]}
+        assert providers["docker_compose"]["status"] == "healthy"
+        assert providers["docker_compose"]["metrics"]["containers_running"] == 5
+        assert providers["edge_health"]["status"] == "healthy"
+        assert providers["edge_health"]["metrics"]["min_cert_days_remaining"] == 42
+        assert providers["storage_backup"]["status"] == "healthy"
+        assert providers["storage_backup"]["metrics"]["backups_fresh"] == 3
+        assert body["docker"] == {
+            "configured": True,
+            "read_only": True,
+            "stacks_total": 2,
+            "stacks_healthy": 2,
+            "containers_total": 5,
+            "containers_running": 5,
+            "containers_unhealthy": 0,
+            "containers_exited": 0,
+        }
+        assert body["edge_health"] == {
+            "configured": True,
+            "targets_total": 4,
+            "targets_healthy": 4,
+            "targets_degraded": 0,
+            "targets_down": 0,
+            "certs_total": 2,
+            "certs_expiring_soon": 0,
+            "certs_expired": 0,
+            "dns_total": 2,
+            "dns_failing": 0,
+            "min_cert_days_remaining": 42,
+        }
+        assert body["storage_backup"] == {
+            "configured": True,
+            "mounts_total": 2,
+            "mounts_healthy": 2,
+            "mounts_unhealthy": 0,
+            "pools_total": 1,
+            "pools_degraded": 0,
+            "backups_total": 3,
+            "backups_fresh": 3,
+            "backups_stale": 0,
+            "backups_failed": 0,
+        }
+        assert body["attention_items"] == []
+
+
+async def test_infra_overview_degraded_docker_edge_storage_issues_sorted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_overview_env(monkeypatch)
+    from reliaforge.events import EventBus
+    from reliaforge.plugins.context import PluginContext
+    from reliaforge.plugins.contract import PluginManifest
+    from reliaforge.plugins.settings import load_plugin_settings
+    from reliaforge.services import ServiceContainer
+
+    from reliaforge_plugins.plugins.infra_overview.plugin import Plugin as OverviewPlugin
+
+    assert OverviewPlugin.settings_class is not None
+
+    class _DockerStub:
+        async def get_summary(self) -> dict[str, Any]:
+            return {
+                "configured": True,
+                "read_only": False,
+                "stacks_total": 2,
+                "stacks_healthy": 1,
+                "containers_total": 5,
+                "containers_running": 3,
+                "containers_unhealthy": 1,
+                "containers_exited": 1,
+                "issues": [
+                    {
+                        "id": "c-exited",
+                        "kind": "container_exited",
+                        "target": "media/worker",
+                        "severity": "warning",
+                        "detail": "Exited (1)",
+                    },
+                    {
+                        "id": "c-unhealthy",
+                        "kind": "container_unhealthy",
+                        "target": "core/proxy",
+                        "severity": "danger",
+                        "detail": "Healthcheck failing",
+                    },
+                ],
+            }
+
+    class _EdgeStub:
+        async def get_summary(self) -> dict[str, Any]:
+            return {
+                "configured": True,
+                "targets_total": 4,
+                "targets_healthy": 2,
+                "targets_degraded": 1,
+                "targets_down": 1,
+                "certs_total": 2,
+                "certs_expiring_soon": 1,
+                "certs_expired": 0,
+                "dns_total": 2,
+                "dns_failing": 1,
+                "min_cert_days_remaining": 11,
+                "issues": [
+                    {
+                        "id": "tls-soon",
+                        "kind": "tls",
+                        "target": "app.example.com",
+                        "severity": "warning",
+                        "detail": "Expires in 11d",
+                    },
+                    {
+                        "id": "dns-mismatch",
+                        "kind": "dns",
+                        "target": "edge.example.net",
+                        "severity": "danger",
+                        "detail": "Expected 198.51.100.10",
+                    },
+                ],
+            }
+
+    class _StorageStub:
+        async def get_summary(self) -> dict[str, Any]:
+            return {
+                "configured": True,
+                "mounts_total": 2,
+                "mounts_healthy": 1,
+                "mounts_unhealthy": 1,
+                "pools_total": 1,
+                "pools_degraded": 0,
+                "backups_total": 3,
+                "backups_fresh": 2,
+                "backups_stale": 1,
+                "backups_failed": 0,
+                "issues": [
+                    {
+                        "id": "bak-stale",
+                        "kind": "backup",
+                        "target": "pg-nightly",
+                        "severity": "warning",
+                        "detail": "31h since last snapshot",
+                    },
+                    {
+                        "id": "mnt-nas",
+                        "kind": "mount",
+                        "target": "/mnt/media",
+                        "severity": "danger",
+                        "detail": "Sentinel missing",
+                    },
+                ],
+            }
+
+    manifest = PluginManifest.model_validate(
+        json.loads((PLUGINS_ROOT / "infra_overview" / "manifest.json").read_text(encoding="utf-8"))
+    )
+    plugin = OverviewPlugin(manifest)
+    plugin.mark_validated()
+    services = ServiceContainer()
+    services.register("docker.inventory", "docker_compose", _DockerStub())
+    services.register("edge.health", "edge_health", _EdgeStub())
+    services.register("storage.backup", "storage_backup", _StorageStub())
+    ctx = PluginContext(
+        "infra_overview",
+        services,
+        EventBus(1.0),
+        manifest.capabilities,
+        load_plugin_settings(OverviewPlugin.settings_class, "infra_overview"),
+        dependencies=("docker_compose", "edge_health", "storage_backup"),
+    )
+    assert await plugin.initialize(ctx) is True
+    assert await plugin.start() is True
+    assert plugin.service is not None
+
+    snapshot = await plugin.service.get_snapshot()
+    providers = {p.id: p for p in snapshot.providers}
+    assert providers["docker_compose"].status == "degraded"
+    assert providers["edge_health"].status == "degraded"
+    assert providers["storage_backup"].status == "degraded"
+    assert snapshot.docker is not None and snapshot.docker.read_only is False
+    assert snapshot.edge_health is not None and snapshot.edge_health.min_cert_days_remaining == 11
+    assert snapshot.storage_backup is not None and snapshot.storage_backup.backups_stale == 1
+
+    severities = [item.severity for item in snapshot.attention_items]
+    assert severities == ["danger", "danger", "danger", "warning", "warning", "warning"]
+    by_id = {item.id: item for item in snapshot.attention_items}
+    assert by_id["docker:c-unhealthy"].source == "docker_compose"
+    assert by_id["docker:c-unhealthy"].route == "/p/docker_compose"
+    assert by_id["edge:dns-mismatch"].source == "edge_health"
+    assert by_id["edge:dns-mismatch"].route == "/p/edge_health"
+    assert by_id["storage:mnt-nas"].source == "storage_backup"
+    assert by_id["storage:mnt-nas"].route == "/p/storage_backup"
+    await plugin.stop()
+
+
+async def test_infra_overview_optional_new_providers_partial_timeout_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_overview_env(monkeypatch, timeout_seconds="0.1")
+    from reliaforge.events import EventBus
+    from reliaforge.plugins.context import PluginContext
+    from reliaforge.plugins.contract import PluginManifest
+    from reliaforge.plugins.settings import load_plugin_settings
+    from reliaforge.services import ServiceContainer
+
+    from reliaforge_plugins.plugins.infra_overview.plugin import Plugin as OverviewPlugin
+
+    assert OverviewPlugin.settings_class is not None
+
+    class _BadDocker:
+        pass
+
+    class _UnconfiguredEdge:
+        async def get_summary(self) -> dict[str, Any]:
+            return {"configured": False}
+
+    manifest = PluginManifest.model_validate(
+        json.loads((PLUGINS_ROOT / "infra_overview" / "manifest.json").read_text(encoding="utf-8"))
+    )
+    plugin = OverviewPlugin(manifest)
+    plugin.mark_validated()
+
+    # Case 1: partial availability (edge unconfigured, docker bad interface, storage absent)
+    services = ServiceContainer()
+    services.register("docker.inventory", "docker_compose", _BadDocker())
+    services.register("edge.health", "edge_health", _UnconfiguredEdge())
+    ctx = PluginContext(
+        "infra_overview",
+        services,
+        EventBus(1.0),
+        manifest.capabilities,
+        load_plugin_settings(OverviewPlugin.settings_class, "infra_overview"),
+        dependencies=("docker_compose", "edge_health", "storage_backup"),
+    )
+    assert await plugin.initialize(ctx) is True
+    assert await plugin.start() is True
+    assert plugin.service is not None
+
+    snap1 = await plugin.service.get_snapshot()
+    providers1 = {p.id: p for p in snap1.providers}
+    assert providers1["docker_compose"].status == "degraded"
+    assert providers1["docker_compose"].summary == "Interface error"
+    assert snap1.docker is None
+    assert providers1["edge_health"].status == "unavailable"
+    assert providers1["edge_health"].summary == "Not configured"
+    assert snap1.edge_health is not None and snap1.edge_health.configured is False
+    assert "storage_backup" not in providers1
+    assert snap1.storage_backup is None
+    await plugin.stop()
+
+    # Case 2: timeout isolation, provider error, and None summary payload
+    class _SlowEdge:
+        async def get_summary(self) -> dict[str, Any]:
+            import asyncio
+
+            await asyncio.sleep(2.0)
+            return {"configured": True}
+
+    class _FailingStorage:
+        async def get_summary(self) -> dict[str, Any]:
+            raise RuntimeError("disk check crashed")
+
+    class _NoneDocker:
+        async def get_summary(self) -> Any:
+            return None
+
+    services2 = ServiceContainer()
+    services2.register("docker.inventory", "docker_compose", _NoneDocker())
+    services2.register("edge.health", "edge_health", _SlowEdge())
+    services2.register("storage.backup", "storage_backup", _FailingStorage())
+    ctx2 = PluginContext(
+        "infra_overview",
+        services2,
+        EventBus(1.0),
+        manifest.capabilities,
+        load_plugin_settings(OverviewPlugin.settings_class, "infra_overview"),
+        dependencies=("docker_compose", "edge_health", "storage_backup"),
+    )
+    assert await plugin.initialize(ctx2) is True
+    assert await plugin.start() is True
+    assert plugin.service is not None
+
+    started = time.monotonic()
+    snap2 = await plugin.service.get_snapshot()
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    providers2 = {p.id: p for p in snap2.providers}
+    assert providers2["docker_compose"].status == "unavailable"
+    assert providers2["docker_compose"].summary == "Not configured"
+    assert snap2.docker is not None and snap2.docker.configured is False
+    assert providers2["edge_health"].status == "degraded"
+    assert providers2["edge_health"].summary == "Timed out"
+    assert snap2.edge_health is None
+    assert providers2["storage_backup"].status == "degraded"
+    assert providers2["storage_backup"].summary == "Provider error"
+    assert snap2.storage_backup is None
+    await plugin.stop()
+
+
+def test_alert_attention_items_enrich_job_name_and_pod_targets() -> None:
+    from reliaforge_plugins.plugins.infra_overview.models import TopologyHost
+    from reliaforge_plugins.plugins.infra_overview.service import (
+        _alert_attention_items,
+        _argo_attention_items,
+        _pod_attention_items,
+        _pve_attention_items,
+    )
+
+    alerts = _alert_attention_items(
+        [
+            {
+                "fingerprint": "fp-job-1",
+                "alertname": "KubeJobFailed",
+                "namespace": "batch",
+                "severity": "warning",
+                "summary": "Job failed to complete.",
+                "labels": {
+                    "job_name": "nightly-sync-29930",
+                    "pod": "kube-state-metrics-0",
+                },
+            },
+            {
+                "fingerprint": "fp-job-2",
+                "alertname": "KubeJobFailed",
+                "namespace": "batch",
+                "severity": "critical",
+                "job_name": "invoice-export-29931",
+                "summary": "Job failed to complete.",
+            },
+            {
+                "fingerprint": "fp-pod-top",
+                "alertname": "KubePodCrashLooping",
+                "namespace": "apps",
+                "severity": "warning",
+                "pod": "api-0",
+            },
+            {
+                "fingerprint": "fp-pod-nested",
+                "alertname": "KubePodNotReady",
+                "namespace": "apps",
+                "severity": "warning",
+                "labels": {"pod": "worker-1"},
+            },
+            {
+                "fingerprint": "fp-meta",
+                "alertname": "Watchdog",
+                "is_meta": True,
+                "labels": {"pod": "ignored"},
+            },
+        ]
+    )
+    assert [item.target for item in alerts] == [
+        "batch/KubeJobFailed · nightly-sync-29930",
+        "batch/KubeJobFailed · invoice-export-29931",
+        "apps/KubePodCrashLooping · api-0",
+        "apps/KubePodNotReady · worker-1",
+    ]
+    assert all(item.route == "/p/observability?tab=alerts" for item in alerts)
+
+    pods = _pod_attention_items(
+        [{"namespace": "team a", "name": "api/0", "phase": "Failed", "restarts": 0}]
+    )
+    assert pods[0].route == "/p/kubernetes?tab=pods&ns=team%20a&q=api%2F0"
+
+    apps = _argo_attention_items(
+        [{"name": "web prod", "sync_status": "Synced", "health_status": "Degraded"}]
+    )
+    assert apps[0].route == "/p/gitops_argocd?app=web%20prod"
+
+    pve = _pve_attention_items(
+        [TopologyHost(host="pve 01", status="online", cpu_ratio=0.1, mem_ratio=0.92, guests=[])],
+        {
+            "pve 01": [
+                {"storage": "nvme", "used_fraction": 0.91, "total_bytes": 100, "active": True}
+            ]
+        },
+    )
+    assert [item.route for item in pve] == [
+        "/p/proxmox?node=pve%2001",
+        "/p/proxmox?node=pve%2001",
+    ]
+
+
+async def test_unconfigured_optional_domains_never_emit_degraded_or_issues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_overview_env(monkeypatch)
+    from reliaforge.events import EventBus
+    from reliaforge.plugins.context import PluginContext
+    from reliaforge.plugins.contract import PluginManifest
+    from reliaforge.plugins.settings import load_plugin_settings
+    from reliaforge.services import ServiceContainer
+
+    from reliaforge_plugins.plugins.infra_overview.plugin import Plugin as OverviewPlugin
+
+    assert OverviewPlugin.settings_class is not None
+
+    class _UnconfiguredDockerWithNoise:
+        async def get_summary(self) -> dict[str, Any]:
+            return {
+                "configured": False,
+                "read_only": True,
+                "stacks_total": 1,
+                "stacks_healthy": 0,
+                "containers_unhealthy": 1,
+                "issues": [{"id": "noise", "target": "x", "severity": "danger", "detail": "bad"}],
+            }
+
+    class _UnconfiguredEdgeWithNoise:
+        async def get_summary(self) -> dict[str, Any]:
+            return {"configured": False, "targets_down": 1, "issues": [{"target": "x"}]}
+
+    class _UnconfiguredStorageWithNoise:
+        async def get_summary(self) -> dict[str, Any]:
+            return {"configured": False, "mounts_unhealthy": 1, "issues": [{"target": "x"}]}
+
+    manifest = PluginManifest.model_validate(
+        json.loads((PLUGINS_ROOT / "infra_overview" / "manifest.json").read_text(encoding="utf-8"))
+    )
+    plugin = OverviewPlugin(manifest)
+    plugin.mark_validated()
+    services = ServiceContainer()
+    services.register("docker.inventory", "docker_compose", _UnconfiguredDockerWithNoise())
+    services.register("edge.health", "edge_health", _UnconfiguredEdgeWithNoise())
+    services.register("storage.backup", "storage_backup", _UnconfiguredStorageWithNoise())
+    ctx = PluginContext(
+        "infra_overview",
+        services,
+        EventBus(1.0),
+        manifest.capabilities,
+        load_plugin_settings(OverviewPlugin.settings_class, "infra_overview"),
+        dependencies=("docker_compose", "edge_health", "storage_backup"),
+    )
+    assert await plugin.initialize(ctx) is True
+    assert await plugin.start() is True
+    assert plugin.service is not None
+
+    snapshot = await plugin.service.get_snapshot()
+    providers = {p.id: p for p in snapshot.providers}
+    assert providers["docker_compose"].status == "unavailable"
+    assert providers["edge_health"].status == "unavailable"
+    assert providers["storage_backup"].status == "unavailable"
+    assert snapshot.docker is not None and snapshot.docker.configured is False
+    assert snapshot.edge_health is not None and snapshot.edge_health.configured is False
+    assert snapshot.storage_backup is not None and snapshot.storage_backup.configured is False
+    assert snapshot.attention_items == []
+    await plugin.stop()

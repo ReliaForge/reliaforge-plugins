@@ -28,6 +28,42 @@ def escape_logql_literal(value: str) -> str:
     )
 
 
+_DETECTED_LEVEL_FILTERS: dict[str, str] = {
+    "errors_warnings": '| detected_level=~"(?i)(error|err|fatal|critical|warn|warning)"',
+    "error": '| detected_level=~"(?i)(error|err|fatal|critical)"',
+    "warn": '| detected_level=~"(?i)(warn|warning)"',
+    "info": '| detected_level=~"(?i)info"',
+    "debug": '| detected_level=~"(?i)debug"',
+}
+_NOISE_EXCLUSION_PIPELINE = '!= "kube-probe" != "/loki/api/v1/push" !~ "\\\\s(200|204)\\\\s"'
+
+
+def _append_level_matcher_or_filter(
+    matchers: list[str],
+    pipeline_stages: list[str],
+    level: str | None,
+    *,
+    level_in_stream_labels: bool,
+) -> None:
+    if level is None:
+        return
+    cleaned = level.strip()
+    if not cleaned:
+        return
+    lower = cleaned.lower()
+    if level_in_stream_labels:
+        if lower == "errors_warnings":
+            matchers.append('level=~"(?i)(error|err|fatal|critical|warn|warning)"')
+        else:
+            matchers.append(f'level="{escape_logql_literal(cleaned)}"')
+        return
+    preset = _DETECTED_LEVEL_FILTERS.get(lower)
+    if preset is not None:
+        pipeline_stages.append(preset)
+    else:
+        pipeline_stages.append(f'| detected_level="{escape_logql_literal(cleaned)}"')
+
+
 def build_logql_query(
     *,
     namespace: str | None = None,
@@ -35,15 +71,16 @@ def build_logql_query(
     pod: str | None = None,
     level: str | None = None,
     search: str | None = None,
+    level_in_stream_labels: bool = False,
+    exclude_noise: bool = False,
 ) -> str:
-    """Build a strictly literal LogQL query without regex injection."""
+    """Build a strictly parameterized LogQL query supporting Loki 3.x detected_level."""
 
     matchers: list[str] = []
     for label, raw_value in (
         ("namespace", namespace),
         ("app", app),
         ("pod", pod),
-        ("level", level),
     ):
         if raw_value is None:
             continue
@@ -51,10 +88,23 @@ def build_logql_query(
         if cleaned:
             matchers.append(f'{label}="{escape_logql_literal(cleaned)}"')
 
+    metadata_stages: list[str] = []
+    _append_level_matcher_or_filter(
+        matchers,
+        metadata_stages,
+        level,
+        level_in_stream_labels=level_in_stream_labels,
+    )
+
     selector = f"{{{','.join(matchers)}}}" if matchers else '{namespace!=""}'
-    if search is None:
+    line_stages: list[str] = []
+    cleaned_search = search.strip() if search is not None else ""
+    if cleaned_search:
+        line_stages.append(f'|= "{escape_logql_literal(cleaned_search)}"')
+    if exclude_noise:
+        line_stages.append(_NOISE_EXCLUSION_PIPELINE)
+
+    stages = [*line_stages, *metadata_stages]
+    if not stages:
         return selector
-    cleaned_search = search.strip()
-    if not cleaned_search:
-        return selector
-    return f'{selector} |= "{escape_logql_literal(cleaned_search)}"'
+    return f"{selector} {' '.join(stages)}"

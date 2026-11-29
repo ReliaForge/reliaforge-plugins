@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from reliaforge_plugins._shared.intents import RiskLevel
 
 AuditHttpStatus = Literal["succeeded", "failed", "blocked"]
+AuditExportFormat = Literal["jsonl", "csv"]
 
 
 class AuditHttpEntry(BaseModel):
@@ -56,3 +57,4 @@ class AuditSummaryResponse(BaseModel):
     persistent: bool
     total_entries: int
     last_24h: AuditSummary24h
+    webhook_enabled: bool = False

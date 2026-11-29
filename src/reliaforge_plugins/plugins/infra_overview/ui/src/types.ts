@@ -10,9 +10,19 @@ export interface ProviderSummary {
   metrics?: Record<string, number>
 }
 
+export type AttentionSource =
+  | "observability"
+  | "kubernetes"
+  | "gitops_argocd"
+  | "proxmox"
+  | "docker_compose"
+  | "edge_health"
+  | "storage_backup"
+  | string
+
 export interface AttentionItem {
   id: string
-  source: "observability" | "kubernetes" | "gitops_argocd" | "proxmox" | string
+  source: AttentionSource
   severity: "warning" | "danger"
   kind: string
   target: string
@@ -76,6 +86,44 @@ export interface ArgocdSnapshot {
   degraded?: number
 }
 
+export interface DockerOverviewSummary {
+  configured: boolean
+  read_only: boolean
+  stacks_total: number
+  stacks_healthy: number
+  containers_total: number
+  containers_running: number
+  containers_unhealthy: number
+  containers_exited: number
+}
+
+export interface EdgeHealthOverviewSummary {
+  configured: boolean
+  targets_total: number
+  targets_healthy: number
+  targets_degraded: number
+  targets_down: number
+  certs_total: number
+  certs_expiring_soon: number
+  certs_expired: number
+  dns_total: number
+  dns_failing: number
+  min_cert_days_remaining: number | null
+}
+
+export interface StorageBackupOverviewSummary {
+  configured: boolean
+  mounts_total: number
+  mounts_healthy: number
+  mounts_unhealthy: number
+  pools_total: number
+  pools_degraded: number
+  backups_total: number
+  backups_fresh: number
+  backups_stale: number
+  backups_failed: number
+}
+
 export interface RecentAuditItem {
   id: string
   occurred_at: string
@@ -107,6 +155,9 @@ export interface InfraSnapshotResponse {
   kubernetes: KubernetesSnapshot | null
   alerts: AlertsSnapshot | null
   argocd: ArgocdSnapshot | null
+  docker?: DockerOverviewSummary | null
+  edge_health?: EdgeHealthOverviewSummary | null
+  storage_backup?: StorageBackupOverviewSummary | null
   recent_audit: RecentAuditItem[]
   catalog: CatalogItem[]
   platform_links: DeepLink[]

@@ -118,8 +118,14 @@ jobs:
 
           STATUS_JSON="$(curl -fsS http://127.0.0.1:8000/api/v1/status)"
           echo "$STATUS_JSON"
-          echo "$STATUS_JSON" | grep -q '"total":6'
+          echo "$STATUS_JSON" | grep -q '"total":9'
           echo "$STATUS_JSON" | grep -q '"error":0'
+          ME_JSON="$(curl -fsS \
+            -H 'X-ReliaForge-Identity: smoke@example.com' \
+            -H 'X-ReliaForge-Proxy-Secret: replace-smoke-test-32char-secret-value!!' \
+            http://127.0.0.1:8000/api/v1/me)"
+          echo "$ME_JSON"
+          echo "$ME_JSON" | grep -q '"role":"admin"'
           curl -fsS http://127.0.0.1:8000/ | grep -qi '<!doctype html>'
           docker rm -f rf-smoke
 
@@ -134,8 +140,10 @@ jobs:
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:latest
-          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:0.1.0
+          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:0.2.0
+          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:v0.2.0
           docker tag ghcr.io/reliaforge/reliaforge:smoke "ghcr.io/reliaforge/reliaforge:sha-${SHORT_SHA}"
           docker push ghcr.io/reliaforge/reliaforge:latest
-          docker push ghcr.io/reliaforge/reliaforge:0.1.0
+          docker push ghcr.io/reliaforge/reliaforge:0.2.0
+          docker push ghcr.io/reliaforge/reliaforge:v0.2.0
           docker push "ghcr.io/reliaforge/reliaforge:sha-${SHORT_SHA}"

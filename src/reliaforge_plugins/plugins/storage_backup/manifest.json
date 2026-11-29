@@ -1,0 +1,36 @@
+{
+  "id": "storage_backup",
+  "name": "Storage & Backup",
+  "version": "1.0.0",
+  "description": "Mountpoint integrity, storage pool health, and backup freshness SLA monitoring.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [
+    {
+      "id": "ops_audit",
+      "version": "^1.0.0",
+      "optional": true
+    },
+    {
+      "id": "proxmox",
+      "version": "^1.0.0",
+      "optional": true
+    }
+  ],
+  "capabilities": ["storage.backup"],
+  "frontend": {
+    "category": "Infrastructure",
+    "ui_mode": "esm",
+    "nav": [
+      {
+        "label": "Storage & Backup",
+        "label_zh": "存储与备份",
+        "path": "",
+        "icon": "hard-drive",
+        "order": 60,
+        "section": "workspace"
+      }
+    ],
+    "provides_themes": []
+  }
+}

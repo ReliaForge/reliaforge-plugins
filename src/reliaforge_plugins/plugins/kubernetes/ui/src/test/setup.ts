@@ -260,7 +260,14 @@ const sdkModule = {
     onCancel,
   }: {
     open: boolean
-    request: { title: string; description: string; argocdManagedWarning?: string; confirmButtonLabel?: string; cancelButtonLabel?: string } | null
+    request: {
+      title: string
+      description: string
+      warningBanner?: string
+      argocdManagedWarning?: string
+      confirmButtonLabel?: string
+      cancelButtonLabel?: string
+    } | null
     onConfirm: () => void
     onCancel: () => void
   }) => {
@@ -270,6 +277,7 @@ const sdkModule = {
       { role: "dialog" },
       createElement("h2", null, request.title),
       createElement("p", null, request.description),
+      request.warningBanner ? createElement("p", null, request.warningBanner) : null,
       request.argocdManagedWarning ? createElement("p", null, request.argocdManagedWarning) : null,
       createElement("button", { type: "button", onClick: onCancel }, request.cancelButtonLabel ?? "Cancel"),
       createElement("button", { type: "button", onClick: onConfirm }, request.confirmButtonLabel ?? "Confirm"),
@@ -281,22 +289,65 @@ const sdkModule = {
     parseLine,
     title,
   }: {
-    lines?: Array<{ id?: string; message: string }>
+    lines?: Array<{ id?: string; source?: string; message: string }>
     streamUrl?: string
-    parseLine?: (ev: MessageEvent<string>) => { message: string } | null
+    parseLine?: (ev: MessageEvent<string>) => { source?: string; message: string } | null
     title?: string
   }) => {
     const sample = parseLine
-      ? parseLine({ data: JSON.stringify({ line: "parsed-sse-line" }) } as MessageEvent<string>)
+      ? parseLine({ data: JSON.stringify({ source: "alpha", line: "parsed-sse-line" }) } as MessageEvent<string>)
       : null
     return createElement(
       "section",
       { "data-testid": "log-viewer", "data-stream-url": streamUrl ?? "" },
       title ? createElement("h3", null, title) : null,
-      sample ? createElement("span", { "data-testid": "parsed-sse-sample" }, sample.message) : null,
-      lines.map((l, i) => createElement("div", { key: l.id ?? i }, l.message)),
+      sample
+        ? createElement(
+            "span",
+            { "data-testid": "parsed-sse-sample", "data-sample-source": sample.source ?? "" },
+            sample.message,
+          )
+        : null,
+      lines.map((l, i) =>
+        createElement(
+          "div",
+          { key: l.id ?? i },
+          l.source ? createElement("span", { "data-testid": "log-line-source" }, l.source) : null,
+          l.message,
+        ),
+      ),
     )
   },
+  TargetSwitcher: ({
+    targets,
+    value,
+    onChange,
+    label,
+  }: {
+    targets: Array<{ id: string; label: string; status?: string; meta?: string }>
+    value: string
+    onChange: (id: string) => void
+    label?: string
+  }) =>
+    createElement(
+      "div",
+      { "data-testid": "target-switcher" },
+      createElement(
+        "select",
+        {
+          "aria-label": label ?? "Cluster",
+          value,
+          onChange: (e: React.ChangeEvent<HTMLSelectElement>) => onChange(e.target.value),
+        },
+        targets.map((t) =>
+          createElement(
+            "option",
+            { key: t.id, value: t.id },
+            t.meta ? `${t.label} (${t.meta})` : t.label,
+          ),
+        ),
+      ),
+    ),
   TerminalPane: ({ connection, title }: { connection: { wsUrl: string } | null; title?: string }) =>
     createElement("section", { "data-testid": "terminal-pane", "data-ws-url": connection?.wsUrl ?? "" }, title ?? "Terminal"),
   PluginLink: ({
@@ -310,8 +361,13 @@ const sdkModule = {
     children?: ReactNode
     [k: string]: unknown
   }) => {
-    const trimmed = to.replace(/^\/+|\/+$/g, "")
-    const href = trimmed ? `/p/${pluginId}/${trimmed}` : `/p/${pluginId}`
+    const raw = to.trim()
+    const match = raw.match(/[?#]/)
+    const pathPart = match && match.index !== undefined ? raw.slice(0, match.index) : raw
+    const suffix = match && match.index !== undefined ? raw.slice(match.index) : ""
+    const trimmed = pathPart.replace(/^\/+|\/+$/g, "")
+    const base = trimmed ? `/p/${pluginId}/${trimmed}` : `/p/${pluginId}`
+    const href = `${base}${suffix}`
     return createElement("a", { href, ...rest }, children)
   },
   apiFetch: (path: string, options?: ApiFetchOptions) => testSdkState.apiFetch(path, options),

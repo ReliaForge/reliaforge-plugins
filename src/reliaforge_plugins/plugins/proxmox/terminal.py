@@ -11,7 +11,7 @@ from fastapi import WebSocket, WebSocketDisconnect, WebSocketException, status
 from websockets.typing import Subprotocol
 
 from reliaforge_plugins._shared.audit import AuditRecorderProtocol, AuditRecordInput
-from reliaforge_plugins._shared.guards import _resolve_audit_recorder
+from reliaforge_plugins._shared.guards import _resolve_audit_recorder, enforce_minimum_role
 from reliaforge_plugins._shared.intents import RiskLevel
 from reliaforge_plugins._shared.sessions import SessionCapacityError, SessionRegistry
 from reliaforge_plugins._shared.terminal import (
@@ -71,6 +71,7 @@ async def _authorize_terminal_connection(
     plugin: object,
     service: ProxmoxService,
     sessions: SessionRegistry,
+    principal: object | None = None,
     actor: str,
     node: str,
     vmid: int,
@@ -84,13 +85,25 @@ async def _authorize_terminal_connection(
         ) from exc
 
     target = f"{safe_node}/lxc/{vmid}"
+    recorder = _resolve_audit_recorder(plugin)
+    if principal is not None:
+        try:
+            enforce_minimum_role(principal, "admin", is_websocket=True)
+        except WebSocketException:
+            await _safe_record_denied(
+                recorder,
+                actor=actor,
+                target=target,
+                reason="Requires admin role",
+            )
+            raise
+
     if not service.is_configured:
         raise WebSocketException(
             code=status.WS_1013_TRY_AGAIN_LATER,
             reason="Proxmox plugin is not configured",
         )
 
-    recorder = _resolve_audit_recorder(plugin)
     if not service.settings.enable_terminal or vmid not in service.settings.allowed_terminal_vmids:
         await _safe_record_denied(
             recorder,
@@ -186,6 +199,7 @@ async def _pump_browser_to_pve(
                 return
             if isinstance(decoded, TerminalBinaryFrame):
                 sessions.touch(session_id)
+                sessions.record_bytes(session_id, bytes_in=len(decoded.data))
                 header = f"0:{len(decoded.data)}:".encode("ascii")
                 await pve_ws.send(header + decoded.data)
             elif isinstance(decoded, TerminalControlFrame):
@@ -216,6 +230,7 @@ async def _pump_pve_to_browser(
             payload = message if isinstance(message, bytes) else str(message).encode("utf-8")
             if payload:
                 sessions.touch(session_id)
+                sessions.record_bytes(session_id, bytes_out=len(payload))
                 await websocket.send_bytes(payload)
         with contextlib.suppress(Exception):
             await websocket.send_text(encode_exit(0))
@@ -260,6 +275,43 @@ async def _heartbeat_and_idle_watchdog(
         _cancel_siblings(tasks)
 
 
+async def _record_terminal_closed(
+    recorder: AuditRecorderProtocol,
+    sessions: SessionRegistry,
+    session_id: str,
+    *,
+    actor: str,
+    target: str,
+    node: str,
+    vmid: int,
+) -> None:
+    session_stats = sessions.stats(session_id)
+    duration_seconds = session_stats.duration_seconds if session_stats is not None else 0.0
+    bytes_in = session_stats.bytes_in if session_stats is not None else 0
+    bytes_out = session_stats.bytes_out if session_stats is not None else 0
+    with contextlib.suppress(Exception):
+        await recorder.record(
+            AuditRecordInput(
+                plugin_id="proxmox",
+                actor=actor,
+                action="lxc.terminal",
+                target=target,
+                risk=RiskLevel.SENSITIVE,
+                outcome="closed",
+                reason=(
+                    f"Closed LXC terminal session on {target} (duration {duration_seconds:.3f}s)"
+                ),
+                metadata={
+                    "node": node,
+                    "vmid": vmid,
+                    "duration_seconds": duration_seconds,
+                    "bytes_in": bytes_in,
+                    "bytes_out": bytes_out,
+                },
+            )
+        )
+
+
 async def handle_lxc_terminal(
     *,
     plugin: object,
@@ -267,6 +319,7 @@ async def handle_lxc_terminal(
     sessions: SessionRegistry,
     ws_connect: Callable[..., Any],
     websocket: WebSocket,
+    principal: object | None = None,
     actor: str,
     node: str,
     vmid: int,
@@ -279,6 +332,7 @@ async def handle_lxc_terminal(
         plugin=plugin,
         service=service,
         sessions=sessions,
+        principal=principal,
         actor=actor,
         node=node,
         vmid=vmid,
@@ -348,19 +402,15 @@ async def handle_lxc_terminal(
                         with contextlib.suppress(Exception):
                             await pve_ws.close()
                 finally:
-                    with contextlib.suppress(Exception):
-                        await recorder.record(
-                            AuditRecordInput(
-                                plugin_id="proxmox",
-                                actor=actor,
-                                action="lxc.terminal",
-                                target=target,
-                                risk=RiskLevel.SENSITIVE,
-                                outcome="closed",
-                                reason=f"Closed LXC terminal session on {target}",
-                                metadata={"node": safe_node, "vmid": vmid},
-                            )
-                        )
+                    await _record_terminal_closed(
+                        recorder,
+                        sessions,
+                        session_id,
+                        actor=actor,
+                        target=target,
+                        node=safe_node,
+                        vmid=vmid,
+                    )
     except SessionCapacityError:
         await websocket.send_text(encode_error("session_capacity_exceeded"))
         await _safe_close_browser(websocket, code=1013, reason="Session capacity reached")

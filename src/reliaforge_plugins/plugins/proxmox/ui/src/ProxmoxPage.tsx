@@ -3,7 +3,6 @@ import {
   Button,
   ConfirmActionDialog,
   DataTable,
-  LogViewer,
   PageHeader,
   RelativeTime,
   RowActions,
@@ -19,12 +18,15 @@ import {
   useLocale,
   type ConfirmActionRequest,
   type DataTableColumn,
-  type LogLine,
   type PluginPageProps,
   type RowActionMenuEntry,
+  type StatGridProps,
 } from "@reliaforge/plugin-sdk"
 import {
   Activity,
+  Archive,
+  Camera,
+  Disc,
   ExternalLink,
   HardDrive,
   ListChecks,
@@ -34,18 +36,34 @@ import {
   Terminal,
 } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useInRouterContext, useSearchParams } from "react-router-dom"
+import { GuestAgentSection } from "./GuestAgentSection"
+import { GuestSnapshotsSection } from "./GuestSnapshotsSection"
+import { BackupsTabPanel, DisksTabPanel, TaskStatusBadge } from "./NodeHealthTabs"
+import { StaticLogViewer, type StaticLogEntry } from "./StaticLogViewer"
 import { formatBytes, formatRate, formatUptime } from "./format"
-import { getProxmoxCopy } from "./i18n"
+import {
+  formatTaskExitStatus,
+  formatTaskState,
+  formatTaskType,
+  getProxmoxCopy,
+} from "./i18n"
 import type {
   ActionExecuteResponse,
   ActionPreviewResponse,
   GuestAction,
   GuestKind,
+  ProxmoxBackupJobItem,
+  ProxmoxBackupsResponse,
+  ProxmoxDisksResponse,
   ProxmoxGuest,
+  ProxmoxGuestAgentResponse,
   ProxmoxGuestsResponse,
   ProxmoxOverviewResponse,
   ProxmoxRrdPoint,
   ProxmoxRrdResponse,
+  ProxmoxSnapshotItem,
+  ProxmoxSnapshotsResponse,
   ProxmoxStorageResponse,
   ProxmoxSyslogResponse,
   ProxmoxTask,
@@ -54,13 +72,21 @@ import type {
   RrdTimeframe,
 } from "./types"
 
-type ProxmoxTab = "guests" | "tasks" | "syslog"
-type GuestSheetTab = "overview" | "terminal"
+type ProxmoxTab = "guests" | "tasks" | "backups" | "disks" | "syslog"
+type GuestSheetTab = "overview" | "snapshots" | "terminal"
+type NodeErrorKey = "guests" | "storage" | "rrd" | "tasks" | "backups" | "disks" | "syslog"
 
 interface PendingGuestAction {
   guest: ProxmoxGuest
   action: GuestAction
   preview: ActionPreviewResponse
+  snapname?: string
+}
+
+interface PreviewActionOptions {
+  snapname?: string
+  description?: string
+  include_ram?: boolean
 }
 
 interface GuestSheetState {
@@ -120,6 +146,11 @@ function TimeframePills({
   )
 }
 
+function minMax(values: number[]): [number, number] | null {
+  if (values.length === 0) return null
+  return [Math.min(...values), Math.max(...values)]
+}
+
 function RrdStatTiles({
   cpuPct,
   cpuMeta,
@@ -129,6 +160,7 @@ function RrdStatTiles({
   points,
   copy,
   testId,
+  columns,
 }: {
   cpuPct: number
   cpuMeta?: string
@@ -138,20 +170,36 @@ function RrdStatTiles({
   points: ProxmoxRrdPoint[]
   copy: ReturnType<typeof getProxmoxCopy>
   testId?: string
+  columns?: StatGridProps["columns"]
 }) {
   const memRatio = memTotalBytes > 0 ? memUsedBytes / memTotalBytes : 0
   const latestPoint = points.length > 0 ? points[points.length - 1] : null
+  const cpuSeries = points.map((p) => p.cpu_ratio * 100)
+  const memSeries = points.map((p) => p.mem_used_bytes)
+  const netInSeries = points.map((p) => p.netin_bps)
+  const netOutSeries = points.map((p) => p.netout_bps)
+
+  const cpuRange = minMax(cpuSeries)
+  const memRange = minMax(memSeries)
+  const netInRange = minMax(netInSeries)
+  const netOutRange = minMax(netOutSeries)
 
   return (
-    <StatGrid data-testid={testId}>
+    <StatGrid data-testid={testId} columns={columns}>
       <StatTile
+        className="min-w-0"
         label={copy.rrdCpu}
         meta={cpuMeta}
         value={`${cpuPct.toFixed(1)}%`}
         tone={metricTone(cpuRatio)}
+        detail={
+          cpuRange
+            ? `${cpuRange[0].toFixed(1)}% – ${cpuRange[1].toFixed(1)}%`
+            : undefined
+        }
         chart={
           <Sparkline
-            values={points.map((p) => p.cpu_ratio * 100)}
+            values={cpuSeries}
             min={0}
             max={100}
             color={cpuRatio >= 0.8 ? "warning" : "accent"}
@@ -160,35 +208,57 @@ function RrdStatTiles({
         }
       />
       <StatTile
+        className="min-w-0"
         label={copy.rrdMem}
         meta={`/ ${formatBytes(memTotalBytes)} (${(memRatio * 100).toFixed(0)}%)`}
         value={formatBytes(memUsedBytes)}
         tone={metricTone(memRatio)}
+        detail={
+          memRange
+            ? `${formatBytes(memRange[0])} – ${formatBytes(memRange[1])}`
+            : undefined
+        }
         chart={
           <Sparkline
-            values={points.map((p) => p.mem_used_bytes / 1024 ** 3)}
+            values={memSeries}
+            min={0}
+            max={memTotalBytes > 0 ? memTotalBytes : undefined}
             color={metricTone(memRatio) === "default" ? "accent" : metricTone(memRatio)}
             label={copy.rrdMem}
           />
         }
       />
       <StatTile
+        className="min-w-0"
         label={copy.rrdNetIn}
         value={latestPoint ? formatRate(latestPoint.netin_bps) : "—"}
+        detail={
+          netInRange
+            ? `${formatRate(netInRange[0])} – ${formatRate(netInRange[1])}`
+            : undefined
+        }
         chart={
           <Sparkline
-            values={points.map((p) => p.netin_bps / 1024)}
+            values={netInSeries}
+            min={0}
             color="info"
             label={copy.rrdNetIn}
           />
         }
       />
       <StatTile
+        className="min-w-0"
         label={copy.rrdNetOut}
         value={latestPoint ? formatRate(latestPoint.netout_bps) : "—"}
+        detail={
+          netOutRange
+            ? `${formatRate(netOutRange[0])} – ${formatRate(netOutRange[1])}`
+            : undefined
+        }
         chart={
           <Sparkline
-            values={points.map((p) => p.netout_bps / 1024)}
+            values={netOutSeries}
+            min={0}
             color="accent"
             label={copy.rrdNetOut}
           />
@@ -198,9 +268,34 @@ function RrdStatTiles({
   )
 }
 
+const VALID_MAIN_TABS = new Set<ProxmoxTab>(["guests", "tasks", "backups", "disks", "syslog"])
+
+function ProxmoxPageWithRouter() {
+  const [searchParams] = useSearchParams()
+  return <ProxmoxPageInner searchParams={searchParams} />
+}
+
+function ProxmoxPageStandalone() {
+  const searchParams = useMemo(
+    () => new URLSearchParams(typeof window !== "undefined" ? window.location.search : ""),
+    [],
+  )
+  return <ProxmoxPageInner searchParams={searchParams} />
+}
+
 export function ProxmoxPage(_props: PluginPageProps) {
+  const inRouter = useInRouterContext()
+  return inRouter ? <ProxmoxPageWithRouter /> : <ProxmoxPageStandalone />
+}
+
+function ProxmoxPageInner({ searchParams }: { searchParams: URLSearchParams }) {
   const { locale } = useLocale()
   const copy = getProxmoxCopy(locale)
+
+  const deepNode = searchParams.get("node")?.trim() ?? ""
+  const deepVmidRaw = searchParams.get("vmid")?.trim() ?? ""
+  const deepVmid = deepVmidRaw ? Number.parseInt(deepVmidRaw, 10) : Number.NaN
+  const deepTab = searchParams.get("tab")?.trim() ?? ""
 
   const [overview, setOverview] = useState<ProxmoxOverviewResponse | null>(null)
   const [selectedNode, setSelectedNode] = useState("")
@@ -208,19 +303,22 @@ export function ProxmoxPage(_props: PluginPageProps) {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const [tab, setTab] = useState<ProxmoxTab>("guests")
+  const [tab, setTab] = useState<ProxmoxTab>(() =>
+    !deepVmidRaw && VALID_MAIN_TABS.has(deepTab as ProxmoxTab) ? (deepTab as ProxmoxTab) : "guests",
+  )
   const [kindFilter, setKindFilter] = useState<"all" | GuestKind>("all")
-  const [timeframe, setTimeframe] = useState<RrdTimeframe>("hour")
+  const [nodeTimeframe, setNodeTimeframe] = useState<RrdTimeframe>("hour")
+  const [guestTimeframe, setGuestTimeframe] = useState<RrdTimeframe>("hour")
 
   const [guests, setGuests] = useState<ProxmoxGuest[]>([])
   const [storages, setStorages] = useState<ProxmoxStorageResponse | null>(null)
   const [nodeRrd, setNodeRrd] = useState<ProxmoxRrdResponse | null>(null)
   const [tasks, setTasks] = useState<ProxmoxTask[]>([])
+  const [backups, setBackups] = useState<ProxmoxBackupsResponse | null>(null)
+  const [disks, setDisks] = useState<ProxmoxDisksResponse | null>(null)
   const [syslog, setSyslog] = useState<ProxmoxSyslogResponse | null>(null)
   const [nodeLoading, setNodeLoading] = useState(false)
-  const [nodeErrors, setNodeErrors] = useState<
-    Partial<Record<"guests" | "storage" | "rrd" | "tasks" | "syslog", string>>
-  >({})
+  const [nodeErrors, setNodeErrors] = useState<Partial<Record<NodeErrorKey, string>>>({})
 
   const [selectedTask, setSelectedTask] = useState<ProxmoxTask | null>(null)
   const [taskLog, setTaskLog] = useState<ProxmoxTaskLogResponse | null>(null)
@@ -230,14 +328,37 @@ export function ProxmoxPage(_props: PluginPageProps) {
   const [guestSheet, setGuestSheet] = useState<GuestSheetState | null>(null)
   const [guestRrd, setGuestRrd] = useState<ProxmoxRrdResponse | null>(null)
   const [guestRrdError, setGuestRrdError] = useState<string | null>(null)
+  const [guestSnapshots, setGuestSnapshots] = useState<ProxmoxSnapshotItem[]>([])
+  const [guestSnapshotsLoading, setGuestSnapshotsLoading] = useState(false)
+  const [guestSnapshotsError, setGuestSnapshotsError] = useState<string | null>(null)
+  const [guestAgentInfo, setGuestAgentInfo] = useState<ProxmoxGuestAgentResponse | null>(null)
+  const [guestAgentLoading, setGuestAgentLoading] = useState(false)
+  const [guestAgentError, setGuestAgentError] = useState<string | null>(null)
+
+  const [snapNameInput, setSnapNameInput] = useState("")
+  const [snapDescInput, setSnapDescInput] = useState("")
+  const [snapIncludeRam, setSnapIncludeRam] = useState(false)
 
   const [pendingAction, setPendingAction] = useState<PendingGuestAction | null>(null)
   const [actionExecuting, setActionExecuting] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
 
   const nodeRequestIdRef = useRef(0)
+  const nodeRrdRequestIdRef = useRef(0)
   const taskLogRequestIdRef = useRef(0)
   const guestRrdRequestIdRef = useRef(0)
+  const guestSnapshotsRequestIdRef = useRef(0)
+  const guestAgentRequestIdRef = useRef(0)
+  const deepLinkedKeyRef = useRef<string | null>(null)
+  const prevDeepNodeRef = useRef(deepNode)
+
+  useEffect(() => {
+    if (prevDeepNodeRef.current === deepNode) return
+    prevDeepNodeRef.current = deepNode
+    if (deepNode && overview?.nodes.some((n) => n.node === deepNode)) {
+      setSelectedNode(deepNode)
+    }
+  }, [deepNode, overview?.nodes])
 
   const loadOverview = useCallback(async () => {
     setLoading(true)
@@ -247,6 +368,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
       setOverview(payload)
       setSelectedNode((prev) => {
         if (prev && payload.nodes.some((n) => n.node === prev)) return prev
+        if (deepNode && payload.nodes.some((n) => n.node === deepNode)) return deepNode
         return payload.nodes[0]?.node ?? ""
       })
     } catch (err) {
@@ -254,25 +376,51 @@ export function ProxmoxPage(_props: PluginPageProps) {
     } finally {
       setLoading(false)
     }
-  }, [copy.errorFallback])
+  }, [copy.errorFallback, deepNode])
+
+  const loadNodeRrd = useCallback(
+    async (node: string, tf: RrdTimeframe) => {
+      if (!node) return
+      const reqId = ++nodeRrdRequestIdRef.current
+      setNodeErrors((prev) => ({ ...prev, rrd: undefined }))
+      try {
+        const data = await apiFetch<ProxmoxRrdResponse>(
+          `/plugins/proxmox/nodes/${encodeURIComponent(node)}/rrd?timeframe=${tf}`,
+        )
+        if (reqId !== nodeRrdRequestIdRef.current) return
+        setNodeRrd(data)
+      } catch (err) {
+        if (reqId !== nodeRrdRequestIdRef.current) return
+        setNodeErrors((prev) => ({
+          ...prev,
+          rrd: err instanceof Error ? err.message : copy.errorFallback,
+        }))
+      }
+    },
+    [copy.errorFallback],
+  )
 
   const loadNodeDetails = useCallback(
-    async (node: string, tf: RrdTimeframe) => {
+    async (node: string) => {
       if (!node) return
       const reqId = ++nodeRequestIdRef.current
       setNodeLoading(true)
-      setNodeErrors({})
+      setNodeErrors((prev) => ({
+        rrd: prev.rrd,
+      }))
       const enc = encodeURIComponent(node)
-      const [guestsRes, storageRes, rrdRes, tasksRes, syslogRes] = await Promise.allSettled([
-        apiFetch<ProxmoxGuestsResponse>(`/plugins/proxmox/nodes/${enc}/guests`),
-        apiFetch<ProxmoxStorageResponse>(`/plugins/proxmox/nodes/${enc}/storage`),
-        apiFetch<ProxmoxRrdResponse>(`/plugins/proxmox/nodes/${enc}/rrd?timeframe=${tf}`),
-        apiFetch<ProxmoxTasksResponse>(`/plugins/proxmox/nodes/${enc}/tasks?limit=50`),
-        apiFetch<ProxmoxSyslogResponse>(`/plugins/proxmox/nodes/${enc}/syslog?limit=200`),
-      ])
+      const [guestsRes, storageRes, tasksRes, backupsRes, disksRes, syslogRes] =
+        await Promise.allSettled([
+          apiFetch<ProxmoxGuestsResponse>(`/plugins/proxmox/nodes/${enc}/guests`),
+          apiFetch<ProxmoxStorageResponse>(`/plugins/proxmox/nodes/${enc}/storage`),
+          apiFetch<ProxmoxTasksResponse>(`/plugins/proxmox/nodes/${enc}/tasks?limit=50`),
+          apiFetch<ProxmoxBackupsResponse>(`/plugins/proxmox/nodes/${enc}/backups`),
+          apiFetch<ProxmoxDisksResponse>(`/plugins/proxmox/nodes/${enc}/disks`),
+          apiFetch<ProxmoxSyslogResponse>(`/plugins/proxmox/nodes/${enc}/syslog?limit=200`),
+        ])
       if (reqId !== nodeRequestIdRef.current) return
 
-      const nextErrors: Partial<Record<"guests" | "storage" | "rrd" | "tasks" | "syslog", string>> = {}
+      const nextErrors: Partial<Record<NodeErrorKey, string>> = {}
       if (guestsRes.status === "fulfilled") {
         setGuests(guestsRes.value.guests)
       } else {
@@ -285,17 +433,24 @@ export function ProxmoxPage(_props: PluginPageProps) {
         setStorages(null)
         nextErrors.storage = storageRes.reason instanceof Error ? storageRes.reason.message : copy.errorFallback
       }
-      if (rrdRes.status === "fulfilled") {
-        setNodeRrd(rrdRes.value)
-      } else {
-        setNodeRrd(null)
-        nextErrors.rrd = rrdRes.reason instanceof Error ? rrdRes.reason.message : copy.errorFallback
-      }
       if (tasksRes.status === "fulfilled") {
         setTasks(tasksRes.value.tasks)
       } else {
         setTasks([])
         nextErrors.tasks = tasksRes.reason instanceof Error ? tasksRes.reason.message : copy.errorFallback
+      }
+      if (backupsRes.status === "fulfilled") {
+        setBackups(backupsRes.value)
+      } else {
+        setBackups(null)
+        nextErrors.backups =
+          backupsRes.reason instanceof Error ? backupsRes.reason.message : copy.errorFallback
+      }
+      if (disksRes.status === "fulfilled") {
+        setDisks(disksRes.value)
+      } else {
+        setDisks(null)
+        nextErrors.disks = disksRes.reason instanceof Error ? disksRes.reason.message : copy.errorFallback
       }
       if (syslogRes.status === "fulfilled") {
         setSyslog(syslogRes.value)
@@ -304,7 +459,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
         nextErrors.syslog = syslogRes.reason instanceof Error ? syslogRes.reason.message : copy.errorFallback
       }
 
-      setNodeErrors(nextErrors)
+      setNodeErrors((prev) => ({ ...nextErrors, ...(prev.rrd ? { rrd: prev.rrd } : {}) }))
       setNodeLoading(false)
     },
     [copy.errorFallback],
@@ -319,22 +474,35 @@ export function ProxmoxPage(_props: PluginPageProps) {
     setGuestSheet(null)
     setGuestRrd(null)
     setGuestRrdError(null)
+    setGuestSnapshots([])
+    setGuestSnapshotsError(null)
+    setGuestAgentInfo(null)
+    setGuestAgentError(null)
     setSelectedTask(null)
     setTaskLog(null)
     setTaskLogError(null)
+    setNodeRrd(null)
   }, [selectedNode])
 
   useEffect(() => {
     if (overview?.configured && selectedNode) {
-      void loadNodeDetails(selectedNode, timeframe)
+      void loadNodeDetails(selectedNode)
     }
-  }, [loadNodeDetails, overview?.configured, selectedNode, timeframe])
+  }, [loadNodeDetails, overview?.configured, selectedNode])
+
+  useEffect(() => {
+    if (overview?.configured && selectedNode) {
+      void loadNodeRrd(selectedNode, nodeTimeframe)
+    }
+  }, [loadNodeRrd, nodeTimeframe, overview?.configured, selectedNode])
 
   const loadGuestRrd = useCallback(
-    async (guest: ProxmoxGuest, tf: RrdTimeframe) => {
+    async (guest: ProxmoxGuest, tf: RrdTimeframe, reset = false) => {
       if (!selectedNode) return
       const reqId = ++guestRrdRequestIdRef.current
-      setGuestRrd(null)
+      if (reset) {
+        setGuestRrd(null)
+      }
       setGuestRrdError(null)
       try {
         const data = await apiFetch<ProxmoxRrdResponse>(
@@ -350,15 +518,89 @@ export function ProxmoxPage(_props: PluginPageProps) {
     [copy.errorFallback, selectedNode],
   )
 
+  const loadGuestSnapshots = useCallback(
+    async (guest: ProxmoxGuest) => {
+      if (!selectedNode) return
+      const reqId = ++guestSnapshotsRequestIdRef.current
+      setGuestSnapshotsLoading(true)
+      setGuestSnapshotsError(null)
+      try {
+        const data = await apiFetch<ProxmoxSnapshotsResponse>(
+          `/plugins/proxmox/nodes/${encodeURIComponent(selectedNode)}/${guest.kind}/${guest.vmid}/snapshots`,
+        )
+        if (reqId !== guestSnapshotsRequestIdRef.current) return
+        setGuestSnapshots(data.snapshots)
+      } catch (err) {
+        if (reqId !== guestSnapshotsRequestIdRef.current) return
+        setGuestSnapshots([])
+        setGuestSnapshotsError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        if (reqId === guestSnapshotsRequestIdRef.current) {
+          setGuestSnapshotsLoading(false)
+        }
+      }
+    },
+    [copy.errorFallback, selectedNode],
+  )
+
+  const loadGuestAgentInfo = useCallback(
+    async (guest: ProxmoxGuest) => {
+      if (!selectedNode || guest.kind !== "qemu") return
+      const reqId = ++guestAgentRequestIdRef.current
+      setGuestAgentLoading(true)
+      setGuestAgentError(null)
+      try {
+        const data = await apiFetch<ProxmoxGuestAgentResponse>(
+          `/plugins/proxmox/nodes/${encodeURIComponent(selectedNode)}/qemu/${guest.vmid}/agent-info`,
+        )
+        if (reqId !== guestAgentRequestIdRef.current) return
+        setGuestAgentInfo(data)
+      } catch (err) {
+        if (reqId !== guestAgentRequestIdRef.current) return
+        setGuestAgentInfo(null)
+        setGuestAgentError(err instanceof Error ? err.message : copy.errorFallback)
+      } finally {
+        if (reqId === guestAgentRequestIdRef.current) {
+          setGuestAgentLoading(false)
+        }
+      }
+    },
+    [copy.errorFallback, selectedNode],
+  )
+
   const openGuestSheet = useCallback(
     (guest: ProxmoxGuest, sheetTab: GuestSheetTab) => {
       const canTerminal = guest.kind === "lxc" && guest.terminal_available && Boolean(selectedNode)
       const resolvedTab: GuestSheetTab = sheetTab === "terminal" && !canTerminal ? "overview" : sheetTab
       setGuestSheet({ guest, tab: resolvedTab })
-      void loadGuestRrd(guest, timeframe)
+      setGuestTimeframe(nodeTimeframe)
+      setGuestSnapshots([])
+      setGuestSnapshotsError(null)
+      setGuestAgentInfo(null)
+      setGuestAgentError(null)
+      setSnapNameInput("")
+      setSnapDescInput("")
+      setSnapIncludeRam(false)
+      void loadGuestRrd(guest, nodeTimeframe, true)
+      void loadGuestSnapshots(guest)
+      if (guest.kind === "qemu") {
+        void loadGuestAgentInfo(guest)
+      }
     },
-    [loadGuestRrd, selectedNode, timeframe],
+    [loadGuestAgentInfo, loadGuestRrd, loadGuestSnapshots, nodeTimeframe, selectedNode],
   )
+
+  useEffect(() => {
+    if (!overview?.configured || !selectedNode || !Number.isFinite(deepVmid)) return
+    const key = `${selectedNode}:${deepVmid}:${deepTab}`
+    if (deepLinkedKeyRef.current === key) return
+    const targetGuest = guests.find((g) => g.vmid === deepVmid)
+    if (!targetGuest) return
+    deepLinkedKeyRef.current = key
+    const sheetTab: GuestSheetTab =
+      deepTab === "snapshots" || deepTab === "terminal" ? deepTab : "overview"
+    openGuestSheet(targetGuest, sheetTab)
+  }, [deepTab, deepVmid, guests, openGuestSheet, overview?.configured, selectedNode])
 
   const inspectTask = useCallback(
     async (task: ProxmoxTask) => {
@@ -386,17 +628,37 @@ export function ProxmoxPage(_props: PluginPageProps) {
     [copy.errorFallback, selectedNode],
   )
 
+  const inspectBackupJob = useCallback(
+    (job: ProxmoxBackupJobItem) => {
+      void inspectTask({
+        upid: job.upid,
+        type: "vzdump",
+        status: job.status,
+        state: job.state,
+        user: "",
+        starttime: job.starttime,
+        endtime: job.endtime,
+        vmid: job.vmid,
+      })
+    },
+    [inspectTask],
+  )
+
   const previewGuestAction = useCallback(
-    async (guest: ProxmoxGuest, action: GuestAction) => {
+    async (guest: ProxmoxGuest, action: GuestAction, options?: PreviewActionOptions) => {
       if (!selectedNode) return
       setActionError(null)
       setError(null)
+      const body: Record<string, unknown> = { action }
+      if (options?.snapname) body.snapname = options.snapname
+      if (options?.description) body.description = options.description
+      if (options?.include_ram) body.include_ram = true
       try {
         const preview = await apiFetch<ActionPreviewResponse>(
           `/plugins/proxmox/nodes/${encodeURIComponent(selectedNode)}/${guest.kind}/${guest.vmid}/actions/preview`,
-          { method: "POST", body: { action } },
+          { method: "POST", body },
         )
-        setPendingAction({ guest, action, preview })
+        setPendingAction({ guest, action, preview, snapname: options?.snapname })
       } catch (err) {
         setError(err instanceof Error ? err.message : copy.errorFallback)
       }
@@ -419,9 +681,28 @@ export function ProxmoxPage(_props: PluginPageProps) {
         setError(`${result.message || result.status} (${copy.auditRecorded}: ${result.audit_id})`)
         return
       }
+      const completedAction = pendingAction.action
+      const targetGuest = pendingAction.guest
       setPendingAction(null)
       setNotice(`${result.message} (${copy.auditRecorded}: ${result.audit_id})`)
-      await Promise.all([loadOverview(), loadNodeDetails(selectedNode, timeframe)])
+      if (completedAction === "create_snapshot") {
+        setSnapNameInput("")
+        setSnapDescInput("")
+        setSnapIncludeRam(false)
+      }
+      const refreshes: Array<Promise<unknown>> = [
+        loadOverview(),
+        loadNodeDetails(selectedNode),
+        loadNodeRrd(selectedNode, nodeTimeframe),
+      ]
+      if (
+        completedAction === "create_snapshot" ||
+        completedAction === "rollback_snapshot" ||
+        completedAction === "delete_snapshot"
+      ) {
+        refreshes.push(loadGuestSnapshots(targetGuest))
+      }
+      await Promise.all(refreshes)
     } catch (err) {
       setPendingAction(null)
       setActionError(null)
@@ -429,7 +710,17 @@ export function ProxmoxPage(_props: PluginPageProps) {
     } finally {
       setActionExecuting(false)
     }
-  }, [copy.auditRecorded, copy.errorFallback, loadNodeDetails, loadOverview, pendingAction, selectedNode, timeframe])
+  }, [
+    copy.auditRecorded,
+    copy.errorFallback,
+    loadGuestSnapshots,
+    loadNodeDetails,
+    loadNodeRrd,
+    loadOverview,
+    nodeTimeframe,
+    pendingAction,
+    selectedNode,
+  ])
 
   const activeGuest = guestSheet?.guest ?? null
   const terminalConnection = useMemo(() => {
@@ -454,9 +745,20 @@ export function ProxmoxPage(_props: PluginPageProps) {
       if (act === "shutdown") return copy.actionShutdown
       if (act === "reboot") return copy.actionReboot
       if (act === "stop") return copy.actionStop
+      if (act === "create_snapshot") return copy.actionCreateSnapshot
+      if (act === "rollback_snapshot") return copy.actionRollbackSnapshot
+      if (act === "delete_snapshot") return copy.actionDeleteSnapshot
       return act
     },
-    [copy.actionReboot, copy.actionShutdown, copy.actionStart, copy.actionStop],
+    [
+      copy.actionCreateSnapshot,
+      copy.actionDeleteSnapshot,
+      copy.actionReboot,
+      copy.actionRollbackSnapshot,
+      copy.actionShutdown,
+      copy.actionStart,
+      copy.actionStop,
+    ],
   )
 
   const guestColumns = useMemo<DataTableColumn<ProxmoxGuest>[]>(
@@ -466,11 +768,10 @@ export function ProxmoxPage(_props: PluginPageProps) {
         header: copy.colGuestId,
         accessor: (row) => row.vmid,
         sortValue: (row) => row.vmid,
-        width: 112,
         nowrap: true,
         numeric: true,
         cell: (row) => (
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1">
             <Badge tone="neutral">{row.kind.toUpperCase()}</Badge>
             <span className="font-mono text-xs font-semibold tabular-nums text-ink">{row.vmid}</span>
           </span>
@@ -480,8 +781,8 @@ export function ProxmoxPage(_props: PluginPageProps) {
         id: "name",
         header: copy.colName,
         accessor: (row) => `${row.name} ${row.tags.join(" ")}`,
-        minWidth: 160,
         truncate: true,
+        className: "max-w-[7.5rem] sm:max-w-[14rem]",
         cell: (row) => (
           <span className="inline-flex items-center gap-1.5">
             <span className="font-medium text-ink">{row.name}</span>
@@ -501,12 +802,28 @@ export function ProxmoxPage(_props: PluginPageProps) {
         cell: (row) => <Status value={row.status} />,
       },
       {
+        id: "ip",
+        header: copy.colGuestIp,
+        accessor: (row) => `${row.primary_ip ?? ""} ${(row.ip_addresses ?? []).join(" ")}`.trim(),
+        nowrap: true,
+        hideBelow: "sm",
+        cell: (row) => (
+          <span
+            className={`font-mono text-xs tabular-nums ${row.primary_ip ? "text-ink" : "text-muted"}`}
+            title={(row.ip_addresses ?? []).length > 0 ? row.ip_addresses?.join(", ") : undefined}
+          >
+            {row.primary_ip || "—"}
+          </span>
+        ),
+      },
+      {
         id: "cpu",
         header: copy.colCpu,
         accessor: (row) => row.cpu_ratio,
         numeric: true,
         align: "right",
         nowrap: true,
+        hideBelow: "md",
         cell: (row) => (
           <span className="font-mono text-xs tabular-nums text-ink">
             {(row.cpu_ratio * 100).toFixed(1)}% · {row.cpus}c
@@ -520,6 +837,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
         numeric: true,
         align: "right",
         nowrap: true,
+        hideBelow: "sm",
         cell: (row) => (
           <span className="font-mono text-xs tabular-nums text-ink">
             {formatBytes(row.mem_used_bytes)} / {formatBytes(row.mem_total_bytes)}
@@ -597,6 +915,12 @@ export function ProxmoxPage(_props: PluginPageProps) {
               icon: <Activity className="h-3.5 w-3.5" aria-hidden="true" />,
               onClick: () => openGuestSheet(row, "overview"),
             },
+            {
+              id: "snapshots",
+              label: copy.openSnapshots,
+              icon: <Camera className="h-3.5 w-3.5" aria-hidden="true" />,
+              onClick: () => openGuestSheet(row, "snapshots"),
+            },
             ...(canTerminal
               ? [
                   {
@@ -637,9 +961,13 @@ export function ProxmoxPage(_props: PluginPageProps) {
       {
         id: "type",
         header: copy.colTaskType,
-        accessor: (row) => row.type,
+        accessor: (row) => `${row.type} ${formatTaskType(row.type, locale)}`,
         nowrap: true,
-        cell: (row) => <span className="font-mono text-xs font-semibold text-ink">{row.type}</span>,
+        cell: (row) => (
+          <span className="font-mono text-xs font-semibold text-ink">
+            {formatTaskType(row.type, locale)}
+          </span>
+        ),
       },
       {
         id: "vmid",
@@ -670,9 +998,11 @@ export function ProxmoxPage(_props: PluginPageProps) {
         accessor: (row) => row.status,
         nowrap: true,
         cell: (row) => (
-          <Status
-            value={row.status === "OK" ? "ok" : row.status ? "error" : "unknown"}
-            label={row.status || "—"}
+          <TaskStatusBadge
+            status={row.status}
+            ok={row.status.trim().toUpperCase() === "OK"}
+            running={row.state === "running"}
+            locale={locale}
           />
         ),
       },
@@ -694,17 +1024,17 @@ export function ProxmoxPage(_props: PluginPageProps) {
         cell: (row) => <span className="font-mono text-[11px] text-muted">{row.upid}</span>,
       },
     ],
-    [copy],
+    [copy, locale],
   )
 
-  const syslogLines = useMemo<LogLine[]>(() => {
+  const syslogLines = useMemo<StaticLogEntry[]>(() => {
     return (syslog?.lines ?? []).map((line) => ({
       id: `sys-${line.n}`,
       message: line.t,
     }))
   }, [syslog])
 
-  const taskLogLines = useMemo<LogLine[]>(() => {
+  const taskLogLines = useMemo<StaticLogEntry[]>(() => {
     return (taskLog?.lines ?? []).map((line) => ({
       id: `task-${line.n}`,
       message: line.t,
@@ -738,6 +1068,9 @@ export function ProxmoxPage(_props: PluginPageProps) {
         cancelButtonLabel: copy.cancelBtn,
         warningBanner: pendingAction.preview.warnings.length > 0
           ? pendingAction.preview.warnings.join(" · ")
+          : undefined,
+        details: pendingAction.snapname
+          ? [{ label: copy.snapshotNameLabel, value: pendingAction.snapname }]
           : undefined,
       }
     : null
@@ -840,7 +1173,10 @@ export function ProxmoxPage(_props: PluginPageProps) {
               title={copy.refresh}
               onClick={() => {
                 void loadOverview()
-                if (selectedNode) void loadNodeDetails(selectedNode, timeframe)
+                if (selectedNode) {
+                  void loadNodeDetails(selectedNode)
+                  void loadNodeRrd(selectedNode, nodeTimeframe)
+                }
               }}
               className="h-8 w-8 p-0"
             >
@@ -869,7 +1205,7 @@ export function ProxmoxPage(_props: PluginPageProps) {
         <section className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-xs font-semibold text-muted">{copy.nodePerformance}</h2>
-            <TimeframePills value={timeframe} onChange={setTimeframe} copy={copy} />
+            <TimeframePills value={nodeTimeframe} onChange={setNodeTimeframe} copy={copy} />
           </div>
           <RrdStatTiles
             cpuPct={activeNode.cpu_ratio * 100}
@@ -944,14 +1280,26 @@ export function ProxmoxPage(_props: PluginPageProps) {
         )}
       </section>
 
-      <div className="flex items-center gap-1 border-b border-line" role="tablist">
+      <div className="flex flex-wrap items-center gap-1 border-b border-line" role="tablist">
         {(
           [
-            { id: "guests", label: copy.tabGuests, icon: Server },
-            { id: "tasks", label: copy.tabTasks, icon: ListChecks },
-            { id: "syslog", label: copy.tabSyslog, icon: ScrollText },
+            { id: "guests", label: copy.tabGuests, icon: Server, badge: null },
+            { id: "tasks", label: copy.tabTasks, icon: ListChecks, badge: null },
+            {
+              id: "backups",
+              label: copy.tabBackups,
+              icon: Archive,
+              badge: backups?.stale || (backups?.failed_recent ?? 0) > 0 ? "warning" : null,
+            },
+            {
+              id: "disks",
+              label: copy.tabDisks,
+              icon: Disc,
+              badge: disks?.has_warnings ? "warning" : null,
+            },
+            { id: "syslog", label: copy.tabSyslog, icon: ScrollText, badge: null },
           ] as const
-        ).map(({ id, label, icon: Icon }) => (
+        ).map(({ id, label, icon: Icon, badge }) => (
           <button
             key={id}
             type="button"
@@ -966,6 +1314,9 @@ export function ProxmoxPage(_props: PluginPageProps) {
           >
             <Icon className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{label}</span>
+            {badge ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />
+            ) : null}
           </button>
         ))}
       </div>
@@ -1015,14 +1366,38 @@ export function ProxmoxPage(_props: PluginPageProps) {
         </div>
       ) : null}
 
+      {tab === "backups" ? (
+        <BackupsTabPanel
+          backups={backups}
+          loading={nodeLoading}
+          error={nodeErrors.backups}
+          locale={locale}
+          copy={copy}
+          onInspectJob={inspectBackupJob}
+        />
+      ) : null}
+
+      {tab === "disks" ? (
+        <DisksTabPanel
+          disks={disks}
+          loading={nodeLoading}
+          error={nodeErrors.disks}
+          locale={locale}
+          copy={copy}
+        />
+      ) : null}
+
       {tab === "syslog" ? (
-        <LogViewer
+        <StaticLogViewer
+          key={selectedNode}
           title={`${copy.syslogTitle} · ${selectedNode}`}
           lines={syslogLines}
           loading={nodeLoading}
           error={nodeErrors.syslog ?? null}
           emptyMessage={copy.syslogEmpty}
           downloadFileName={`${selectedNode}-syslog.log`}
+          copy={copy}
+          data-testid="log-viewer"
         />
       ) : null}
 
@@ -1081,6 +1456,20 @@ export function ProxmoxPage(_props: PluginPageProps) {
                   <Activity className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{copy.sheetTabOverview}</span>
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={guestSheet.tab === "snapshots"}
+                  onClick={() => setGuestSheet((prev) => (prev ? { ...prev, tab: "snapshots" } : prev))}
+                  className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+                    guestSheet.tab === "snapshots"
+                      ? "border-accent text-ink"
+                      : "border-transparent text-muted hover:text-ink"
+                  }`}
+                >
+                  <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{copy.sheetTabSnapshots}</span>
+                </button>
                 {guestSheet.guest.kind === "lxc" && guestSheet.guest.terminal_available && selectedNode ? (
                   <button
                     type="button"
@@ -1102,9 +1491,9 @@ export function ProxmoxPage(_props: PluginPageProps) {
               {guestSheet.tab === "overview" ? (
                 <div className="pb-1.5">
                   <TimeframePills
-                    value={timeframe}
+                    value={guestTimeframe}
                     onChange={(nextTf) => {
-                      setTimeframe(nextTf)
+                      setGuestTimeframe(nextTf)
                       void loadGuestRrd(guestSheet.guest, nextTf)
                     }}
                     copy={copy}
@@ -1128,7 +1517,16 @@ export function ProxmoxPage(_props: PluginPageProps) {
                   memTotalBytes={guestSheet.guest.mem_total_bytes}
                   points={guestRrd?.points ?? []}
                   copy={copy}
+                  columns={2}
                 />
+                {guestSheet.guest.kind === "qemu" ? (
+                  <GuestAgentSection
+                    agentInfo={guestAgentInfo}
+                    loading={guestAgentLoading}
+                    error={guestAgentError}
+                    copy={copy}
+                  />
+                ) : null}
                 {guestSheet.guest.allowed_actions.length > 0 ? (
                   <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
                     {guestSheet.guest.allowed_actions.map((act) => (
@@ -1146,12 +1544,41 @@ export function ProxmoxPage(_props: PluginPageProps) {
                   </div>
                 ) : null}
               </div>
+            ) : guestSheet.tab === "snapshots" ? (
+              <GuestSnapshotsSection
+                guest={guestSheet.guest}
+                snapshots={guestSnapshots}
+                loading={guestSnapshotsLoading}
+                error={guestSnapshotsError}
+                canMutate={!overview?.read_only && guestSheet.guest.allowed_actions.length > 0}
+                snapName={snapNameInput}
+                onSnapNameChange={setSnapNameInput}
+                snapDesc={snapDescInput}
+                onSnapDescChange={setSnapDescInput}
+                includeRam={snapIncludeRam}
+                onIncludeRamChange={setSnapIncludeRam}
+                onCreateSnapshot={() =>
+                  void previewGuestAction(guestSheet.guest, "create_snapshot", {
+                    snapname: snapNameInput.trim(),
+                    description: snapDescInput.trim() || undefined,
+                    include_ram: snapIncludeRam,
+                  })
+                }
+                onRollbackSnapshot={(snapname) =>
+                  void previewGuestAction(guestSheet.guest, "rollback_snapshot", { snapname })
+                }
+                onDeleteSnapshot={(snapname) =>
+                  void previewGuestAction(guestSheet.guest, "delete_snapshot", { snapname })
+                }
+                copy={copy}
+              />
             ) : (
-              <div data-testid="proxmox-lxc-terminal-panel">
+              <div data-testid="proxmox-lxc-terminal-panel" className="space-y-2">
+                <p className="text-xs text-muted">{copy.terminalBlankHint}</p>
                 <TerminalPane
                   title={`${selectedNode} · CT ${guestSheet.guest.vmid}`}
                   connection={terminalConnection}
-                  className="h-[calc(100vh-11.5rem)] min-h-[480px]"
+                  className="h-[calc(100vh-13rem)] min-h-[480px]"
                   minHeight={420}
                 />
               </div>
@@ -1163,7 +1590,11 @@ export function ProxmoxPage(_props: PluginPageProps) {
       <Sheet
         open={selectedTask !== null}
         onClose={() => setSelectedTask(null)}
-        title={selectedTask ? `${copy.taskLogTitle}: ${selectedTask.type}` : copy.taskLogTitle}
+        title={
+          selectedTask
+            ? `${copy.taskLogTitle}: ${formatTaskType(selectedTask.type, locale)}`
+            : copy.taskLogTitle
+        }
         size="lg"
         data-testid="proxmox-task-log-panel"
         meta={
@@ -1175,13 +1606,34 @@ export function ProxmoxPage(_props: PluginPageProps) {
         }
       >
         {selectedTask ? (
-          <div data-rf-plugin="proxmox">
-            <LogViewer
-              title={taskLog ? `${taskLog.state} · ${taskLog.exitstatus ?? "—"}` : copy.taskLogLoading}
+          <div data-rf-plugin="proxmox" className="space-y-3">
+            {(() => {
+              const failureDetail =
+                taskLog?.exitstatus && taskLog.exitstatus.trim().toUpperCase() !== "OK"
+                  ? taskLog.exitstatus
+                  : selectedTask.status && selectedTask.status.trim().toUpperCase() !== "OK"
+                    ? selectedTask.status
+                    : null
+              return selectedTask.state !== "running" && failureDetail ? (
+                <div className="rounded-md border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger-ink break-words">
+                  <span className="font-semibold">{copy.taskStatusSummary}: </span>
+                  <span className="font-mono">{failureDetail}</span>
+                </div>
+              ) : null
+            })()}
+            <StaticLogViewer
+              key={selectedTask.upid}
+              title={
+                taskLog
+                  ? `${formatTaskState(taskLog.state, locale)} · ${formatTaskExitStatus(taskLog.exitstatus, locale)}`
+                  : copy.taskLogLoading
+              }
               lines={taskLogLines}
               loading={taskLogLoading}
               error={taskLogError}
               downloadFileName={`pve-task-${selectedTask.type}.log`}
+              copy={copy}
+              data-testid="proxmox-task-log-viewer"
             />
           </div>
         ) : null}

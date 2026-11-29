@@ -41,7 +41,13 @@ const STATUS_LABELS: Record<string, { en: string; zh: string }> = {
   firing: { en: "Firing", zh: "告警中" },
   active: { en: "Active", zh: "触发中" },
   blocked: { en: "Blocked", zh: "已拦截" },
-  suppressed: { en: "Suppressed", zh: "已静默" },
+  suppressed: { en: "Inhibited", zh: "已抑制" },
+  inhibited: { en: "Inhibited", zh: "已抑制" },
+  silenced: { en: "Silenced", zh: "已静默" },
+  danger: { en: "Critical", zh: "严重" },
+  critical: { en: "Critical", zh: "严重" },
+  unavailable: { en: "Unavailable", zh: "不可用" },
+  unconfigured: { en: "Not configured", zh: "未配置" },
   unknown: { en: "Unknown", zh: "未知" },
 }
 
@@ -369,7 +375,29 @@ const sdkModule = {
       lines.map((l, i) => createElement("div", { key: l.id ?? i }, l.message)),
     ),
   TerminalPane: () => null,
-  PluginLink: ({ children }: { children?: ReactNode }) => createElement("a", null, children),
+  PluginLink: ({
+    to,
+    pluginId,
+    children,
+    ...rest
+  }: {
+    to?: string
+    pluginId?: string
+    children?: ReactNode
+    [k: string]: unknown
+  }) => {
+    const rawTo = (to ?? "").trim()
+    let href = rawTo
+    if (pluginId) {
+      const match = rawTo.match(/[?#]/)
+      const pathPart = (
+        match && match.index !== undefined ? rawTo.slice(0, match.index) : rawTo
+      ).replace(/^\/+|\/+$/g, "")
+      const suffix = match && match.index !== undefined ? rawTo.slice(match.index) : ""
+      href = `/p/${pluginId}${pathPart ? `/${pathPart}` : ""}${suffix}`
+    }
+    return createElement("a", { href, "data-plugin-id": pluginId, ...rest }, children)
+  },
   apiFetch: (path: string, options?: ApiFetchOptions) => testSdkState.apiFetch(path, options),
   createEventSource: () => ({ close: () => undefined }) as unknown as EventSource,
   createWebSocketUrl: (path: string) => `ws://127.0.0.1/api/v1${path}`,

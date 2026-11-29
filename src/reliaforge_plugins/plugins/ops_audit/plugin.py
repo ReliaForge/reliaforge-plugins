@@ -12,6 +12,7 @@ from .router import create_router
 from .service import AuditRecorderService
 from .settings import OpsAuditSettings
 from .store import AuditStore
+from .webhook import AuditWebhookNotifier
 
 LIFECYCLE_EVENT_TOPIC = "platform.plugin.lifecycle"
 
@@ -24,6 +25,7 @@ class Plugin(BasePlugin):
     def __init__(self, manifest: PluginManifest) -> None:
         super().__init__(manifest)
         self._store: AuditStore | None = None
+        self._notifier: AuditWebhookNotifier | None = None
         self._service: AuditRecorderService | None = None
         self.router = create_router(self)
 
@@ -40,8 +42,18 @@ class Plugin(BasePlugin):
         settings = self.context.get_settings(OpsAuditSettings)
         store = AuditStore(db_path=settings.db_path, max_entries=settings.max_entries)
         await store.open()
+        notifier: AuditWebhookNotifier | None = None
+        if settings.webhook_url is not None:
+            notifier = AuditWebhookNotifier(
+                webhook_url=settings.webhook_url,
+                webhook_format=settings.webhook_format,
+                timeout_seconds=settings.webhook_timeout_seconds,
+                verify_tls=settings.webhook_verify_tls,
+                telegram_chat_id=settings.webhook_telegram_chat_id,
+            )
         self._store = store
-        self._service = AuditRecorderService(store)
+        self._notifier = notifier
+        self._service = AuditRecorderService(store, notifier=notifier)
         self.context.register_service("ops_audit.recorder", self._service)
         self.context.subscribe(LIFECYCLE_EVENT_TOPIC, self._handle_lifecycle_event)
 
@@ -51,10 +63,16 @@ class Plugin(BasePlugin):
 
     async def _on_stop(self) -> None:
         store = self._store
+        notifier = self._notifier
         self._service = None
+        self._notifier = None
         self._store = None
-        if store is not None:
-            await store.close()
+        try:
+            if notifier is not None:
+                await notifier.aclose()
+        finally:
+            if store is not None:
+                await store.close()
 
     def _on_health_check(self) -> PluginHealth:
         if self._store is None or self._store.is_closed:

@@ -4,15 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reliaforge-plugins"
-version = "0.1.0"
+version = "0.2.0"
 description = "Official infrastructure, observability, GitOps, and audit plugins for ReliaForge."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [{ name = "Sajo Luo" }]
 dependencies = [
-  "reliaforge>=0.1.0",
+  "reliaforge>=0.2.0",
   "httpx>=0.28,<1",
+  "h2>=4.1,<5",
   "pyyaml>=6.0,<7",
   "websockets>=14,<16",
 ]
@@ -33,8 +34,11 @@ kubernetes = []
 observability = []
 gitops-argocd = []
 infra-overview = []
+docker-compose = []
+edge-health = []
+storage-backup = []
 all = [
-  "reliaforge-plugins[ops-audit,proxmox,kubernetes,observability,gitops-argocd,infra-overview]",
+  "reliaforge-plugins[ops-audit,proxmox,kubernetes,observability,gitops-argocd,infra-overview,docker-compose,edge-health,storage-backup]",
 ]
 dev = [
   "coverage[toml]>=7.6,<8",
@@ -44,6 +48,30 @@ dev = [
   "pytest-asyncio>=1.2,<2",
   "ruff>=0.9,<1",
   "types-PyYAML>=6.0.12,<7",
+]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  ".github",
+  ".gitignore",
+  "LICENSE",
+  "README.md",
+  "README_CN.md",
+  "deploy",
+  "examples",
+  "package-lock.json",
+  "package.json",
+  "pyproject.toml",
+  "scripts",
+  "src",
+  "tests",
+  "tsconfig.base.json",
+]
+artifacts = ["src/reliaforge_plugins/plugins/*/ui/dist/**"]
+exclude = [
+  "src/reliaforge_plugins/plugins/*/ui/node_modules/**",
+  "**/node_modules/**",
+  "**/*.map",
 ]
 
 [tool.hatch.build.targets.wheel]

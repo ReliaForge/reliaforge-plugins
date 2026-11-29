@@ -1,6 +1,6 @@
 import type { ActionRiskLevel } from "@reliaforge/plugin-sdk"
 
-export type ArgoAction = "refresh" | "hard_refresh" | "sync"
+export type ArgoAction = "refresh" | "hard_refresh" | "sync" | "rollback"
 
 export interface ArgoApplication {
   name: string
@@ -9,6 +9,7 @@ export interface ArgoApplication {
   sync_status: "Synced" | "OutOfSync" | "Unknown" | string
   health_status: "Healthy" | "Progressing" | "Degraded" | "Missing" | "Unknown" | string
   revision: string
+  repo_url?: string
   self_heal: boolean
   prune: boolean
   out_of_sync_count: number
@@ -22,6 +23,10 @@ export interface ArgoResource {
   name: string
   status: string
   health: string
+  health_message?: string
+  uid?: string
+  parent_refs?: string[]
+  depth?: number
 }
 
 export interface ArgoApplicationsResponse {
@@ -31,8 +36,38 @@ export interface ArgoApplicationsResponse {
   applications: ArgoApplication[]
 }
 
+export interface ArgoRevisionHistoryItem {
+  id: number
+  revision: string
+  deployed_at: string
+  deploy_started_at: string | null
+  source_repo: string
+  initiated_by: string
+}
+
 export interface ArgoApplicationDetailResponse extends ArgoApplication {
   resources: ArgoResource[]
+  auto_sync?: boolean
+  rollback_blocked_reason?: string | null
+  history?: ArgoRevisionHistoryItem[]
+}
+
+export interface ArgoResourceDiff {
+  kind: string
+  group: string
+  namespace: string
+  name: string
+  status: string
+  unified_diff: string
+  redacted: boolean
+}
+
+export interface ArgoApplicationDiffResponse {
+  name: string
+  has_diff: boolean
+  total_resources: number
+  changed_resources: number
+  diffs: ArgoResourceDiff[]
 }
 
 export interface ActionPreviewResponse {

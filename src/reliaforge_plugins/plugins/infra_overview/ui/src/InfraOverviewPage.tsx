@@ -25,14 +25,17 @@ import {
   Search,
   Server,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { useNavigate } from "react-router-dom"
+import { DomainSummaryCards } from "./DomainSummaryCards"
 import { getInfraCopy, type InfraCopy } from "./i18n"
 import type {
+  ArgocdSnapshot,
   AttentionItem,
   CatalogItem,
   DeepLink,
   InfraSnapshotResponse,
+  KubernetesSnapshot,
   ProviderSummary,
   RecentAuditItem,
   TopologyGuest,
@@ -78,33 +81,102 @@ function formatProviderMetrics(provider: ProviderSummary, locale: SdkLocale, cop
       ? `24h ${m.entries_24h} 条操作 · ${m.failed_24h ?? 0} 失败`
       : `${m.entries_24h} in 24h · ${m.failed_24h ?? 0} failed`
   }
+  if (provider.id === "docker_compose" && "containers_total" in m) {
+    return locale === "zh"
+      ? `${m.containers_running ?? 0}/${m.containers_total} ${copy.runningWord} · ${m.stacks_healthy ?? 0}/${m.stacks_total ?? 0} ${copy.stacksLabel}`
+      : `${m.containers_running ?? 0}/${m.containers_total} ${copy.runningWord} · ${m.stacks_healthy ?? 0}/${m.stacks_total ?? 0} stacks`
+  }
+  if (provider.id === "edge_health" && "targets_total" in m) {
+    const minCert = "min_cert_days_remaining" in m
+      ? ` · ${m.min_cert_days_remaining}${copy.daysUnit} TLS`
+      : ""
+    return locale === "zh"
+      ? `${m.targets_healthy ?? 0}/${m.targets_total} 正常${minCert}`
+      : `${m.targets_healthy ?? 0}/${m.targets_total} healthy${minCert}`
+  }
+  if (provider.id === "storage_backup" && "mounts_total" in m) {
+    return locale === "zh"
+      ? `${m.mounts_healthy ?? 0}/${m.mounts_total} ${copy.mountsLabel} · ${m.backups_fresh ?? 0}/${m.backups_total ?? 0} ${copy.freshWord}`
+      : `${m.mounts_healthy ?? 0}/${m.mounts_total} mounts · ${m.backups_fresh ?? 0}/${m.backups_total ?? 0} fresh`
+  }
   return provider.summary
 }
 
+const ATTENTION_KIND_LABELS: Record<string, keyof InfraCopy> = {
+  alert: "attnKindAlert",
+  pod_restarts: "attnKindPodRestarts",
+  pod_unhealthy: "attnKindPodUnhealthy",
+  argocd_app: "attnKindArgoApp",
+  node_memory: "attnKindNodeMem",
+  storage_pool: "attnKindStoragePool",
+  container_unhealthy: "attnKindContainerUnhealthy",
+  container_exited: "attnKindContainerExited",
+  stack_degraded: "attnKindStackDegraded",
+  http: "attnKindHttp",
+  tcp: "attnKindTcp",
+  tls: "attnKindTls",
+  dns: "attnKindDns",
+  mount: "attnKindMount",
+  pool: "attnKindPool",
+  backup: "attnKindBackup",
+}
+
 function attentionKindLabel(kind: string, copy: InfraCopy): string {
-  if (kind === "alert") return copy.attnKindAlert
-  if (kind === "pod_restarts") return copy.attnKindPodRestarts
-  if (kind === "pod_unhealthy") return copy.attnKindPodUnhealthy
-  if (kind === "argocd_app") return copy.attnKindArgoApp
-  if (kind === "node_memory") return copy.attnKindNodeMem
-  if (kind === "storage_pool") return copy.attnKindStoragePool
-  return kind
+  const key = ATTENTION_KIND_LABELS[kind]
+  if (!key) return kind
+  const value = copy[key]
+  return typeof value === "string" ? value : kind
+}
+
+function resolvePluginTarget(route: string, source: string): { pluginId: string; to: string } {
+  const match = /^\/p\/([^/?#]+)(?:\/([^?#]*))?([?#].*)?$/.exec(route.trim())
+  if (match) {
+    const subPath = match[2] ?? ""
+    const suffix = match[3] ?? ""
+    return { pluginId: match[1], to: `${subPath}${suffix}` }
+  }
+  return { pluginId: source, to: "" }
+}
+
+function buildRouteWithPathFor(route: string, pathFor: (path: string) => string): string {
+  const qIdx = route.search(/[?#]/)
+  if (qIdx === -1) return pathFor(route)
+  return `${pathFor(route.slice(0, qIdx))}${route.slice(qIdx)}`
+}
+
+const ZH_ATTENTION_DETAILS: Record<string, string> = {
+  failed: "失败",
+  unknown: "未知",
+  "synced / degraded": "已同步 · 降级",
+  "outofsync / healthy": "未同步 · 健康",
+  "outofsync / degraded": "未同步 · 降级",
+  "synced / missing": "已同步 · 缺失",
+  "outofsync / missing": "未同步 · 缺失",
+  "synced / progressing": "已同步 · 发布中",
+  "outofsync / progressing": "未同步 · 发布中",
+  "job failed to complete.": "任务执行失败",
+  "job failed to complete": "任务执行失败",
 }
 
 function formatAttentionDetail(item: AttentionItem, locale: SdkLocale): string {
   const cleaned = item.detail.replace(/\s*\(Running\)\s*/gi, "").trim()
   if (item.kind === "pod_restarts" && typeof item.count === "number") {
     const base = locale === "zh" ? `${item.count} 次重启` : `${item.count} restarts`
-    if (!cleaned || /^\d+\s*restarts$/i.test(cleaned)) return base
+    if (!cleaned || /^\d+\s*restarts?$/i.test(cleaned)) return base
     const phaseMatch = /\(([^)]+)\)/.exec(cleaned)
     return phaseMatch ? `${base} (${phaseMatch[1]})` : `${base} · ${cleaned}`
   }
   if (locale !== "zh") return cleaned
-  if (item.kind === "node_memory") {
-    return cleaned.replace(/\s*memory$/i, " 内存")
+  const mapped = ZH_ATTENTION_DETAILS[cleaned.toLowerCase()]
+  if (mapped) return mapped
+  if (item.kind === "node_memory" || /^.+\s+memory$/i.test(cleaned)) {
+    return cleaned.replace(/^(.+?)\s*memory$/i, "内存 $1")
   }
-  if (item.kind === "storage_pool") {
-    return cleaned.replace(/\s*used$/i, " 已用")
+  if (item.kind === "storage_pool" || /^.+\s+used$/i.test(cleaned)) {
+    return cleaned.replace(/^(.+?)\s*used$/i, "已用 $1")
+  }
+  if (/^\d+\s+restarts?$/i.test(cleaned)) {
+    return cleaned.replace(/^(\d+)\s+restarts?$/i, "$1 次重启")
   }
   return cleaned
 }
@@ -119,13 +191,109 @@ function formatCatalogSummary(item: CatalogItem, locale: SdkLocale, copy: InfraC
     .replace(/·\s*paused\b/gi, "· 已暂停")
 }
 
-function localizeLinkLabel(label: string, locale: SdkLocale): string {
-  if (locale !== "zh") return label
-  const normalized = label.trim().toLowerCase()
-  if (normalized === "open") return "打开"
-  if (normalized === "docs") return "文档"
-  if (normalized === "dashboard") return "面板"
-  return label
+function localizeCatalogCategory(category: string, copy: InfraCopy): string {
+  return copy.catalogCategories[category.trim().toLowerCase()] ?? category
+}
+
+function localizeLinkLabel(label: string, copy: InfraCopy): string {
+  return copy.linkLabels[label.trim().toLowerCase()] ?? label
+}
+
+function resolveCatalogRoute(item: CatalogItem): string | null {
+  if (item.workload_ref) {
+    const parts = item.workload_ref
+      .split("/")
+      .map((part) => part.trim())
+      .filter(Boolean)
+    if (parts.length >= 3) {
+      const ns = parts[1]
+      const name = parts.slice(2).join("/")
+      return `/p/kubernetes?ns=${encodeURIComponent(ns)}&q=${encodeURIComponent(name)}`
+    }
+    return `/p/kubernetes?q=${encodeURIComponent(item.name)}`
+  }
+  if (item.proxmox_vmid !== null && item.proxmox_vmid !== undefined) {
+    return `/p/proxmox?vmid=${item.proxmox_vmid}`
+  }
+  return null
+}
+
+function buildK8sTileProps(
+  k8sSnap: KubernetesSnapshot | null,
+  available: boolean,
+  copy: InfraCopy,
+): { value: string; tone: "default" | "warning" | "danger"; detail?: string } {
+  if (!available || !k8sSnap) {
+    return { value: copy.unavailable, tone: "default", detail: undefined }
+  }
+  const succeeded = k8sSnap.pods_succeeded ?? 0
+  const failed = k8sSnap.pods_failed ?? 0
+  const unhealthy = k8sSnap.pods_unhealthy ?? 0
+  const value = succeeded > 0
+    ? `${k8sSnap.pods_running} ${copy.runningWord}`
+    : `${k8sSnap.pods_running} / ${k8sSnap.pods_total}`
+  const tone: "default" | "warning" | "danger" = failed > 0
+    ? "danger"
+    : unhealthy > 0
+      ? "warning"
+      : "default"
+  const nodesPart = `${k8sSnap.nodes_ready}/${k8sSnap.nodes_total} ${copy.nodesWord}`
+  let extraPart: string
+  if (failed > 0 && unhealthy > failed) {
+    extraPart = `${failed} ${copy.failedWord} · ${unhealthy} ${copy.unhealthyWord}`
+  } else if (failed > 0) {
+    extraPart = `${failed} ${copy.failedWord}`
+  } else if (unhealthy > 0) {
+    extraPart = `${unhealthy} ${copy.unhealthyWord}`
+  } else if (succeeded > 0) {
+    extraPart = `${succeeded} ${copy.succeededWord}`
+  } else {
+    extraPart = `${k8sSnap.warning_events} ${copy.warningsWord}`
+  }
+  return {
+    value,
+    tone,
+    detail: `${nodesPart} · ${extraPart}`,
+  }
+}
+
+function buildArgoTileProps(
+  argocd: ArgocdSnapshot | null,
+  available: boolean,
+  copy: InfraCopy,
+): { value: string; tone: "default" | "warning" | "danger"; detail?: string } {
+  if (!available || !argocd) {
+    return { value: copy.unavailable, tone: "default", detail: undefined }
+  }
+  const outOfSync = argocd.out_of_sync ?? Math.max(argocd.total - argocd.synced, 0)
+  const degraded = argocd.degraded ?? Math.max(argocd.total - argocd.healthy, 0)
+  const tone: "default" | "warning" | "danger" = outOfSync > 0 && degraded > 0
+    ? "danger"
+    : outOfSync > 0 || degraded > 0
+      ? "warning"
+      : "default"
+  const baseDetail = `${argocd.healthy}/${argocd.total} ${copy.healthyWord}`
+  const suffix = degraded > 0
+    ? ` · ${degraded} ${copy.degradedWord}`
+    : outOfSync > 0
+      ? ` · ${outOfSync} ${copy.outOfSyncWord}`
+      : ""
+  return {
+    value: `${argocd.synced} / ${argocd.total}`,
+    tone,
+    detail: `${baseDetail}${suffix}`,
+  }
+}
+
+function isUnconfiguredOptionalDomain(
+  provider: ProviderSummary,
+  snapshot: InfraSnapshotResponse,
+): boolean {
+  if (provider.status !== "unavailable") return false
+  if (provider.id === "docker_compose") return snapshot.docker?.configured !== true
+  if (provider.id === "edge_health") return snapshot.edge_health?.configured !== true
+  if (provider.id === "storage_backup") return snapshot.storage_backup?.configured !== true
+  return false
 }
 
 function activateOnEnterOrSpace(event: KeyboardEvent<HTMLElement>, action?: () => void) {
@@ -198,21 +366,99 @@ function QuickLinksMenu({ links, label }: { links: DeepLink[]; label: string }) 
   )
 }
 
-function MiniBar({ label, ratio }: { label: string; ratio: number | null | undefined }) {
+function MiniBar({
+  label,
+  ratio,
+  metricKey,
+}: {
+  label: string
+  ratio: number | null | undefined
+  metricKey?: "cpu" | "mem"
+}) {
   const pct = ratio !== null && ratio !== undefined && Number.isFinite(ratio)
     ? Math.max(0, Math.min(100, ratio * 100))
     : null
   return (
-    <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums text-muted">
-      <span>{label}</span>
-      <span className="h-1.5 w-12 overflow-hidden rounded-sm bg-neutral-soft">
+    <span className="inline-flex items-center justify-end gap-1 text-[11px] tabular-nums text-muted xl:gap-1.5">
+      <span className="shrink-0">{label}</span>
+      <span
+        className="h-1.5 w-6 shrink-0 overflow-hidden rounded-full bg-neutral-soft xl:w-12"
+        data-topology-bar={metricKey}
+      >
         <span
-          className={`block h-full ${pct !== null ? pctToneClass(ratio ?? 0) : "bg-muted/30"}`}
+          className={`block h-full rounded-full ${pct !== null ? pctToneClass(ratio ?? 0) : "bg-muted/30"}`}
           style={{ width: `${pct ?? 0}%` }}
         />
       </span>
-      <span className="w-8 text-right font-mono text-ink">{formatRatioPct(ratio)}</span>
+      <span className="w-8 shrink-0 text-right font-mono tabular-nums text-ink xl:w-9">{formatRatioPct(ratio)}</span>
     </span>
+  )
+}
+
+function ratioBadgeToneClass(
+  cpuRatio: number | null | undefined,
+  memRatio: number | null | undefined,
+): string {
+  const cpu = cpuRatio ?? 0
+  const mem = memRatio ?? 0
+  if (cpu >= 0.9 || mem >= 0.9) {
+    return "border-danger/30 bg-danger-soft text-danger-ink"
+  }
+  if (cpu >= 0.8 || mem >= 0.8) {
+    return "border-warning/30 bg-warning-soft text-warning-ink"
+  }
+  return "border-line bg-panel-inset text-muted"
+}
+
+function MobileRatioBadge({
+  cpuRatio,
+  memRatio,
+  copy,
+}: {
+  cpuRatio: number | null | undefined
+  memRatio: number | null | undefined
+  copy: InfraCopy
+}) {
+  const hasCpu = cpuRatio !== null && cpuRatio !== undefined && Number.isFinite(cpuRatio)
+  const hasMem = memRatio !== null && memRatio !== undefined && Number.isFinite(memRatio)
+  if (!hasCpu && !hasMem) return null
+
+  return (
+    <span
+      data-topology-mobile-metrics=""
+      className={`mt-0.5 inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] tabular-nums sm:hidden ${ratioBadgeToneClass(cpuRatio, memRatio)}`}
+    >
+      {copy.hostCpu} {formatRatioPct(cpuRatio)} · {copy.hostMem} {formatRatioPct(memRatio)}
+    </span>
+  )
+}
+
+function TopologyMetricsColumns({
+  cpuRatio,
+  memRatio,
+  statusNode,
+  copy,
+}: {
+  cpuRatio: number | null | undefined
+  memRatio: number | null | undefined
+  statusNode: ReactNode
+  copy: InfraCopy
+}) {
+  return (
+    <div className="flex shrink-0 items-center gap-1.5 xl:gap-3.5">
+      <span className="hidden w-[5.25rem] items-center justify-end sm:inline-flex xl:w-[7.25rem]">
+        <MiniBar label={copy.hostCpu} ratio={cpuRatio} metricKey="cpu" />
+      </span>
+      <span className="hidden w-[5.5rem] items-center justify-end md:inline-flex xl:w-[7.5rem]">
+        <MiniBar label={copy.hostMem} ratio={memRatio} metricKey="mem" />
+      </span>
+      <span
+        className="inline-flex w-[3.75rem] shrink-0 items-center justify-start xl:w-[4.5rem]"
+        data-topology-status=""
+      >
+        {statusNode}
+      </span>
+    </div>
   )
 }
 
@@ -259,14 +505,21 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
   if (!snapshot) return null
 
   const providerStatuses = new Map(snapshot.providers.map((p) => [p.id, p.status]))
+  const visibleProviders = snapshot.providers.filter((p) => !isUnconfiguredOptionalDomain(p, snapshot))
   const k8sAvailable = snapshot.kubernetes !== null && providerStatuses.get("kubernetes") !== "unavailable"
   const argocdAvailable = snapshot.argocd !== null && providerStatuses.get("gitops_argocd") !== "unavailable"
   const alertsAvailable = snapshot.alerts !== null && providerStatuses.get("observability") !== "unavailable"
+  const dockerSnap = snapshot.docker
+  const edgeSnap = snapshot.edge_health
+  const storageSnap = snapshot.storage_backup
+  const attentionItems = snapshot.attention_items ?? []
+  const k8sTile = buildK8sTileProps(snapshot.kubernetes, k8sAvailable, copy)
+  const argoTile = buildArgoTileProps(snapshot.argocd, argocdAvailable, copy)
 
   return (
-    <div className="space-y-3" data-testid="infra-health-widget">
+    <div className="space-y-4" data-testid="infra-health-widget">
       <div className="flex flex-wrap items-center gap-2">
-        {snapshot.providers.map((provider) => (
+        {visibleProviders.map((provider) => (
           <div
             key={provider.id}
             className="inline-flex items-center gap-2 rounded-md border border-line bg-panel-inset px-2.5 py-1.5 text-xs"
@@ -281,35 +534,15 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
       <StatGrid>
         <StatTile
           label={copy.k8sTile}
-          value={
-            k8sAvailable && snapshot.kubernetes
-              ? (snapshot.kubernetes.pods_succeeded ?? 0) > 0
-                ? `${snapshot.kubernetes.pods_running} ${copy.runningWord}`
-                : `${snapshot.kubernetes.pods_running} / ${snapshot.kubernetes.pods_total}`
-              : copy.unavailable
-          }
-          detail={
-            k8sAvailable && snapshot.kubernetes
-              ? `${snapshot.kubernetes.nodes_ready}/${snapshot.kubernetes.nodes_total} ${copy.nodesWord}${
-                  (snapshot.kubernetes.pods_succeeded ?? 0) > 0
-                    ? ` · ${snapshot.kubernetes.pods_succeeded} ${copy.succeededWord}`
-                    : ` · ${snapshot.kubernetes.warning_events} ${copy.warningsWord}`
-                }`
-              : undefined
-          }
+          value={k8sTile.value}
+          tone={k8sTile.tone}
+          detail={k8sTile.detail}
         />
         <StatTile
           label={copy.argocdTile}
-          value={
-            argocdAvailable && snapshot.argocd
-              ? `${snapshot.argocd.synced} / ${snapshot.argocd.total}`
-              : copy.unavailable
-          }
-          detail={
-            argocdAvailable && snapshot.argocd
-              ? `${snapshot.argocd.healthy}/${snapshot.argocd.total} ${copy.healthyWord}`
-              : undefined
-          }
+          value={argoTile.value}
+          tone={argoTile.tone}
+          detail={argoTile.detail}
         />
         <StatTile
           label={copy.alertsTile}
@@ -321,7 +554,108 @@ export function InfraHealthWidget(_props: PluginWidgetProps) {
               : undefined
           }
         />
+        {dockerSnap?.configured ? (
+          <StatTile
+            label={copy.dockerTile}
+            value={`${dockerSnap.containers_running} / ${dockerSnap.containers_total}`}
+            tone={
+              dockerSnap.containers_unhealthy > 0
+                ? "danger"
+                : dockerSnap.containers_exited > 0 || dockerSnap.stacks_healthy < dockerSnap.stacks_total
+                  ? "warning"
+                  : "default"
+            }
+            detail={`${dockerSnap.stacks_healthy}/${dockerSnap.stacks_total} ${copy.stacksLabel}`}
+          />
+        ) : null}
+        {edgeSnap?.configured ? (
+          <StatTile
+            label={copy.edgeTile}
+            value={`${edgeSnap.targets_healthy} / ${edgeSnap.targets_total}`}
+            tone={
+              edgeSnap.targets_down > 0 || edgeSnap.certs_expired > 0 || edgeSnap.dns_failing > 0
+                ? "danger"
+                : edgeSnap.targets_degraded > 0 || edgeSnap.certs_expiring_soon > 0
+                  ? "warning"
+                  : "default"
+            }
+            detail={
+              edgeSnap.min_cert_days_remaining !== null
+                ? `${copy.tlsCertsLabel}: ${edgeSnap.min_cert_days_remaining}${copy.daysUnit}`
+                : undefined
+            }
+          />
+        ) : null}
+        {storageSnap?.configured ? (
+          <StatTile
+            label={copy.storageTile}
+            value={
+              storageSnap.backups_total > 0
+                ? `${storageSnap.backups_fresh} / ${storageSnap.backups_total}`
+                : storageSnap.mounts_total > 0
+                  ? `${storageSnap.mounts_healthy} / ${storageSnap.mounts_total}`
+                  : copy.noCertData
+            }
+            tone={
+              storageSnap.mounts_unhealthy > 0 || storageSnap.pools_degraded > 0 || storageSnap.backups_failed > 0
+                ? "danger"
+                : storageSnap.backups_stale > 0
+                  ? "warning"
+                  : "default"
+            }
+            detail={
+              storageSnap.mounts_total > 0
+                ? `${storageSnap.mounts_healthy}/${storageSnap.mounts_total} ${copy.mountsLabel}`
+                : undefined
+            }
+          />
+        ) : null}
       </StatGrid>
+
+      {attentionItems.length > 0 ? (
+        <div
+          data-testid="infra-widget-anomalies"
+          className="space-y-1.5 rounded-md border border-line bg-panel-inset/60 p-2.5 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2 font-medium text-ink">
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="h-3.5 w-3.5 text-warning-ink" aria-hidden="true" />
+              <span>{copy.widgetAnomaliesHeading}</span>
+            </span>
+            <span className="tabular-nums text-muted">{attentionItems.length}</span>
+          </div>
+          <div className="space-y-1">
+            {attentionItems.slice(0, 4).map((item) => {
+              const target = resolvePluginTarget(item.route, item.source)
+              const sourceLabel = copy.providerNames[item.source] ?? item.source
+              return (
+                <div key={item.id} className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Status
+                      value={item.severity}
+                      variant="badge"
+                      label={item.severity === "danger" ? copy.severityDanger : copy.severityWarning}
+                    />
+                    <Badge tone="neutral">{sourceLabel}</Badge>
+                    <span className="truncate font-mono text-ink">{item.target}</span>
+                    <span className="hidden truncate text-muted sm:inline">
+                      {formatAttentionDetail(item, locale)}
+                    </span>
+                  </div>
+                  <PluginLink
+                    pluginId={target.pluginId}
+                    to={target.to}
+                    className="inline-flex shrink-0 items-center gap-1 font-medium text-accent hover:underline"
+                  >
+                    <span>{copy.openPlugin}</span>
+                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                  </PluginLink>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs text-muted">
         <span className="inline-flex items-center gap-1.5">
@@ -377,21 +711,58 @@ function AttentionStrip({
         <span className="tabular-nums">{items.length}</span>
       </div>
       <div className="divide-y divide-line">
-        {items.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => onNavigate(item.route)}
-            className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
-          >
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Status value={item.severity} variant="badge" label={attentionKindLabel(item.kind, copy)} />
-              <span className="truncate font-mono font-semibold text-ink">{item.target}</span>
-              <span className="truncate text-muted">{formatAttentionDetail(item, locale)}</span>
+        {items.map((item) => {
+          const target = resolvePluginTarget(item.route, item.source)
+          const sourceLabel = copy.providerNames[item.source] ?? item.source
+          const kindLabel = attentionKindLabel(item.kind, copy)
+          const showKindBadge = kindLabel.trim().toLowerCase() !== sourceLabel.trim().toLowerCase()
+          return (
+            <div
+              key={item.id}
+              data-testid={`attention-item-${item.id}`}
+              className="flex items-center justify-between gap-2 px-3.5 py-2 text-xs transition-colors hover:bg-panel-inset"
+            >
+              <button
+                type="button"
+                onClick={() => onNavigate(item.route)}
+                className="flex min-w-0 flex-1 flex-wrap items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <span className="inline-flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
+                  <Status
+                    value={item.severity}
+                    variant="badge"
+                    label={item.severity === "danger" ? copy.severityDanger : copy.severityWarning}
+                    className="min-w-[4.25rem] justify-center"
+                  />
+                  <Badge tone="neutral" className="min-w-[5.25rem] justify-center">
+                    {sourceLabel}
+                  </Badge>
+                  {showKindBadge ? (
+                    <Badge
+                      tone={item.severity === "danger" ? "danger" : "warning"}
+                      className="min-w-[4.5rem] justify-center"
+                    >
+                      {kindLabel}
+                    </Badge>
+                  ) : null}
+                </span>
+                <span className="flex min-w-[min(100%,11rem)] flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 sm:min-w-0 sm:flex-nowrap">
+                  <span className="truncate font-mono font-semibold text-ink">{item.target}</span>
+                  <span className="truncate text-muted">{formatAttentionDetail(item, locale)}</span>
+                </span>
+              </button>
+              <PluginLink
+                pluginId={target.pluginId}
+                to={target.to}
+                aria-label={`${copy.openPlugin} ${sourceLabel}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-line bg-panel px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:border-accent/50 hover:bg-accent-soft"
+              >
+                <span>{copy.openPlugin}</span>
+                <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+              </PluginLink>
             </div>
-            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
-          </button>
-        ))}
+          )
+        })}
       </div>
     </section>
   )
@@ -405,7 +776,7 @@ function GuestRows({
 }: {
   guest: TopologyGuest
   copy: InfraCopy
-  onOpenProxmox: () => void
+  onOpenProxmox: (vmid?: number) => void
   onOpenK8s: () => void
 }) {
   const k8sDetail = guest.k8s_node_detail
@@ -415,66 +786,73 @@ function GuestRows({
     <div className="border-t border-line first:border-t-0">
       <button
         type="button"
-        onClick={onOpenProxmox}
-        className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+        data-topology-row="guest"
+        onClick={() => onOpenProxmox(guest.vmid)}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent xl:gap-3"
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="w-8 shrink-0 font-mono tabular-nums text-muted">{guest.vmid}</span>
-          <Badge tone="neutral">{guest.kind.toUpperCase()}</Badge>
-          <span className="truncate font-medium text-ink">{guest.name}</span>
-        </div>
-        <div className="flex shrink-0 items-center gap-3">
-          {guest.cpu_ratio !== null && guest.cpu_ratio !== undefined ? (
-            <span className="hidden sm:inline-flex">
-              <MiniBar label={copy.hostCpu} ratio={guest.cpu_ratio} />
+        <div className="grid min-w-0 flex-1 grid-cols-[2.25rem_3.25rem_minmax(0,1fr)] items-center gap-2.5">
+          <span className="text-left font-mono tabular-nums text-muted">{guest.vmid}</span>
+          <Badge tone="neutral" className="w-[3.25rem] justify-center px-0 font-mono text-[10px]">
+            {guest.kind.toUpperCase()}
+          </Badge>
+          <div className="flex min-w-0 flex-col items-start">
+            <span className="max-w-full truncate font-medium text-ink" data-topology-name="">
+              {guest.name}
             </span>
-          ) : null}
-          {guest.mem_ratio !== null && guest.mem_ratio !== undefined ? (
-            <span className="hidden md:inline-flex">
-              <MiniBar label={copy.hostMem} ratio={guest.mem_ratio} />
-            </span>
-          ) : null}
-          <Status value={guest.status} variant="dot" />
+            <MobileRatioBadge cpuRatio={guest.cpu_ratio} memRatio={guest.mem_ratio} copy={copy} />
+          </div>
         </div>
+        <TopologyMetricsColumns
+          cpuRatio={guest.cpu_ratio}
+          memRatio={guest.mem_ratio}
+          statusNode={<Status value={guest.status} variant="dot" />}
+          copy={copy}
+        />
       </button>
 
       {k8sName ? (
         <button
           type="button"
-          onClick={onOpenK8s}
-          className="flex w-full items-center justify-between gap-3 border-t border-line/60 bg-panel-inset/60 py-1.5 pl-9 pr-3.5 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+          data-topology-row="k8s"
+          onClick={(e) => {
+            e.stopPropagation()
+            onOpenK8s()
+          }}
+          className="flex w-full items-center justify-between gap-2 border-t border-line/60 bg-panel-inset/60 px-3.5 py-1.5 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent xl:gap-3"
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden="true" />
-            <Boxes className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
-            <span className="truncate font-mono font-medium text-ink">{k8sName}</span>
-            {k8sDetail ? (
-              <span className="shrink-0 tabular-nums text-muted">
-                · {k8sDetail.pods_running}/{k8sDetail.pods_total} {copy.podsWord}
+          <div className="grid min-w-0 flex-1 grid-cols-[2.25rem_3.25rem_minmax(0,1fr)] items-center gap-2.5">
+            <span aria-hidden="true" />
+            <span className="inline-flex items-center justify-end gap-1 pr-1 text-muted">
+              <CornerDownRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <Boxes className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+            </span>
+            <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate font-mono font-medium text-ink" data-topology-name="">
+                {k8sName}
               </span>
-            ) : null}
+              {k8sDetail ? (
+                <span className="shrink-0 whitespace-nowrap text-[11px] tabular-nums text-muted">
+                  · {k8sDetail.pods_running}/{k8sDetail.pods_total} {copy.podsWord}
+                </span>
+              ) : null}
+            </span>
           </div>
-          <div className="flex shrink-0 items-center gap-3">
-            {k8sDetail && k8sDetail.cpu_ratio !== null && k8sDetail.cpu_ratio !== undefined ? (
-              <span className="hidden sm:inline-flex">
-                <MiniBar label={copy.hostCpu} ratio={k8sDetail.cpu_ratio} />
-              </span>
-            ) : null}
-            {k8sDetail && k8sDetail.mem_ratio !== null && k8sDetail.mem_ratio !== undefined ? (
-              <span className="hidden md:inline-flex">
-                <MiniBar label={copy.hostMem} ratio={k8sDetail.mem_ratio} />
-              </span>
-            ) : null}
-            {k8sDetail ? (
-              <Status
-                value={k8sDetail.ready ? "online" : "error"}
-                variant="dot"
-                label={k8sDetail.ready ? copy.nodeReady : copy.nodeNotReady}
-              />
-            ) : (
-              <Badge tone="neutral">{copy.k8sNodeTag}</Badge>
-            )}
-          </div>
+          <TopologyMetricsColumns
+            cpuRatio={k8sDetail?.cpu_ratio}
+            memRatio={k8sDetail?.mem_ratio}
+            statusNode={
+              k8sDetail ? (
+                <Status
+                  value={k8sDetail.ready ? "online" : "error"}
+                  variant="dot"
+                  label={k8sDetail.ready ? copy.nodeReady : copy.nodeNotReady}
+                />
+              ) : (
+                <Badge tone="neutral">{copy.k8sNodeTag}</Badge>
+              )
+            }
+            copy={copy}
+          />
         </button>
       ) : null}
     </div>
@@ -489,7 +867,7 @@ function TopologyPanel({
 }: {
   hosts: TopologyHost[]
   copy: InfraCopy
-  onOpenProxmox: () => void
+  onOpenProxmox: (vmid?: number) => void
   onOpenK8s: () => void
 }) {
   return (
@@ -510,18 +888,26 @@ function TopologyPanel({
             <div key={host.host}>
               <button
                 type="button"
-                onClick={onOpenProxmox}
-                className="flex w-full flex-wrap items-center justify-between gap-2 bg-panel-inset/45 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                data-topology-row="host"
+                onClick={() => onOpenProxmox()}
+                className="flex w-full items-center justify-between gap-2 bg-panel-inset/45 px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent xl:gap-3"
               >
-                <div className="flex items-center gap-2">
-                  <Server className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
-                  <span className="font-mono font-semibold text-ink">{host.host}</span>
-                  <Status value={host.status} variant="dot" />
+                <div className="flex min-w-0 flex-1 flex-col items-start">
+                  <div className="flex w-full min-w-0 items-center gap-2">
+                    <Server className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                    <span className="truncate font-mono font-semibold text-ink">{host.host}</span>
+                    <span className="hidden shrink-0 text-[11px] tabular-nums text-muted sm:inline">
+                      · {host.guests.length} {host.guests.length === 1 ? copy.guestWord : copy.guestsWord}
+                    </span>
+                  </div>
+                  <MobileRatioBadge cpuRatio={host.cpu_ratio} memRatio={host.mem_ratio} copy={copy} />
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <MiniBar label={copy.hostCpu} ratio={host.cpu_ratio} />
-                  <MiniBar label={copy.hostMem} ratio={host.mem_ratio} />
-                </div>
+                <TopologyMetricsColumns
+                  cpuRatio={host.cpu_ratio}
+                  memRatio={host.mem_ratio}
+                  statusNode={<Status value={host.status} variant="dot" />}
+                  copy={copy}
+                />
               </button>
 
               {host.guests.length > 0 ? (
@@ -554,6 +940,7 @@ function CatalogPanel({
   copy,
   onCategoryChange,
   onSearchChange,
+  onNavigate,
 }: {
   items: CatalogItem[]
   categories: string[]
@@ -563,6 +950,7 @@ function CatalogPanel({
   copy: InfraCopy
   onCategoryChange: (cat: string) => void
   onSearchChange: (q: string) => void
+  onNavigate: (route: string) => void
 }) {
   return (
     <section
@@ -608,7 +996,7 @@ function CatalogPanel({
                     : "border border-line bg-panel text-muted hover:text-ink"
                 }`}
               >
-                {cat}
+                {localizeCatalogCategory(cat, copy)}
               </button>
             ))}
           </div>
@@ -619,49 +1007,85 @@ function CatalogPanel({
         <p className="px-4 py-8 text-center text-xs text-muted">{copy.catalogEmpty}</p>
       ) : (
         <div className="divide-y divide-line">
-          {items.map((item) => (
-            <div
-              key={item.id}
-              className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-panel-inset/50"
-            >
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="truncate text-xs font-semibold text-ink">{item.name}</span>
-                  <Badge tone="neutral">{item.category}</Badge>
-                  <Status value={item.status} />
+          {items.map((item) => {
+            const targetRoute = resolveCatalogRoute(item)
+            return (
+              <div
+                key={item.id}
+                data-catalog-row={item.id}
+                role={targetRoute ? "link" : undefined}
+                tabIndex={targetRoute ? 0 : undefined}
+                onClick={targetRoute ? () => onNavigate(targetRoute) : undefined}
+                onKeyDown={
+                  targetRoute
+                    ? (e) => {
+                        if (e.target === e.currentTarget) {
+                          activateOnEnterOrSpace(e, () => onNavigate(targetRoute))
+                        }
+                      }
+                    : undefined
+                }
+                className={`flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 px-3.5 py-2.5 transition-colors sm:flex-nowrap sm:gap-3 ${
+                  targetRoute
+                    ? "cursor-pointer hover:bg-panel-inset/65 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                    : "hover:bg-panel-inset/50"
+                }`}
+              >
+                <div className="min-w-[12rem] flex-1 space-y-0.5 sm:min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-xs font-semibold text-ink">{item.name}</span>
+                    <Badge tone="neutral">{localizeCatalogCategory(item.category, copy)}</Badge>
+                    <Status value={item.status} />
+                  </div>
+                  <p className="truncate text-[11px] text-muted">{formatCatalogSummary(item, locale, copy)}</p>
                 </div>
-                <p className="truncate text-[11px] text-muted">{formatCatalogSummary(item, locale, copy)}</p>
+                {item.links.length > 0 ? (
+                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                    {item.links.map((link) => {
+                      const text = localizeLinkLabel(link.label, copy)
+                      return (
+                        <a
+                          key={link.href}
+                          href={link.href}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={text}
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-line bg-panel px-1.5 text-[11px] font-medium text-ink transition-colors hover:bg-neutral-soft sm:h-7 sm:px-2"
+                        >
+                          <span>{text}</span>
+                          <ExternalLink className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+                        </a>
+                      )
+                    })}
+                  </div>
+                ) : null}
               </div>
-              {item.links.length > 0 ? (
-                <div className="flex shrink-0 items-center gap-1">
-                  {item.links.map((link) => {
-                    const text = localizeLinkLabel(link.label, locale)
-                    return (
-                      <a
-                        key={link.href}
-                        href={link.href}
-                        target="_blank"
-                        rel="noreferrer"
-                        title={text}
-                        className="inline-flex h-7 items-center gap-1 rounded border border-line bg-panel px-2 text-[11px] font-medium text-ink transition-colors hover:bg-neutral-soft"
-                      >
-                        <span>{text}</span>
-                        <ExternalLink className="h-3 w-3 text-muted" aria-hidden="true" />
-                      </a>
-                    )
-                  })}
-                </div>
-              ) : null}
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </section>
   )
 }
 
-function RecentAuditStrip({ entries, copy }: { entries: RecentAuditItem[]; copy: InfraCopy }) {
-  if (entries.length === 0) return null
+function auditRiskTone(risk: string | undefined): "success" | "warning" | "danger" | "neutral" {
+  const normalized = risk?.trim().toLowerCase()
+  if (normalized === "safe") return "success"
+  if (normalized === "reversible" || normalized === "sensitive") return "warning"
+  if (normalized === "destructive") return "danger"
+  return "neutral"
+}
+
+function RecentAuditStrip({
+  entries,
+  copy,
+  onOpenAudit,
+}: {
+  entries: RecentAuditItem[]
+  copy: InfraCopy
+  onOpenAudit: () => void
+}) {
   return (
     <section
       className="overflow-hidden rounded-lg border border-line bg-panel shadow-panel"
@@ -673,22 +1097,44 @@ function RecentAuditStrip({ entries, copy }: { entries: RecentAuditItem[]; copy:
           {copy.viewFullAudit}
         </PluginLink>
       </div>
-      <div className="divide-y divide-line">
-        {entries.slice(0, 5).map((entry) => (
-          <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
-            <div className="flex min-w-0 items-center gap-2">
-              <Status value={entry.status} />
-              <Badge tone="neutral">{entry.plugin_id}</Badge>
-              <span className="font-mono font-medium text-ink">{entry.action_id}</span>
-              <span className="truncate font-mono text-muted">{entry.target}</span>
-            </div>
-            <div className="flex shrink-0 items-center gap-2 text-muted">
-              <span>{entry.actor}</span>
-              <RelativeTime value={entry.occurred_at} />
-            </div>
-          </div>
-        ))}
-      </div>
+      {entries.length === 0 ? (
+        <p className="px-3.5 py-4 text-center text-xs text-muted">{copy.recentAuditEmpty}</p>
+      ) : (
+        <div className="divide-y divide-line">
+          {entries.slice(0, 5).map((entry) => {
+            const riskKey = entry.risk?.trim().toLowerCase()
+            const riskLabel = riskKey ? (copy.riskLabels[riskKey] ?? entry.risk) : null
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                data-audit-row={entry.id}
+                onClick={onOpenAudit}
+                className="block w-full px-3.5 py-2 text-left text-xs transition-colors hover:bg-panel-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <Status value={entry.status} />
+                    <Badge tone="neutral">{copy.providerNames[entry.plugin_id] ?? entry.plugin_id}</Badge>
+                    {riskLabel ? (
+                      <Badge tone={auditRiskTone(entry.risk)}>{riskLabel}</Badge>
+                    ) : null}
+                    <span className="font-mono font-medium text-ink">{entry.action_id}</span>
+                    <span className="truncate font-mono text-muted">{entry.target}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2 text-muted">
+                    <span>{entry.actor}</span>
+                    <RelativeTime value={entry.occurred_at} />
+                  </div>
+                </div>
+                {entry.summary ? (
+                  <p className="mt-0.5 truncate text-[11px] text-muted">{entry.summary}</p>
+                ) : null}
+              </button>
+            )
+          })}
+        </div>
+      )}
     </section>
   )
 }
@@ -744,14 +1190,16 @@ export function InfraOverviewPage(_props: PluginPageProps) {
     return (snapshot?.catalog ?? []).filter((item) => {
       if (categoryFilter && item.category !== categoryFilter) return false
       if (!query) return true
+      const localizedCat = localizeCatalogCategory(item.category, copy).toLowerCase()
       return (
         item.name.toLowerCase().includes(query)
         || item.category.toLowerCase().includes(query)
+        || localizedCat.includes(query)
         || item.summary.toLowerCase().includes(query)
         || (item.workload_ref?.toLowerCase().includes(query) ?? false)
       )
     })
-  }, [categoryFilter, searchQuery, snapshot?.catalog])
+  }, [categoryFilter, copy, searchQuery, snapshot?.catalog])
 
   if (loading && !snapshot) {
     return <StatePanel kind="loading" title={copy.loadingTitle} />
@@ -781,23 +1229,10 @@ export function InfraOverviewPage(_props: PluginPageProps) {
     ? snapshot.topology[0].host
     : snapshot.topology.map((h) => `${h.host} ${(h.mem_ratio * 100).toFixed(0)}%`).join(" · ")
 
-  const k8sSnap = snapshot.kubernetes
-  const k8sSucceeded = k8sSnap?.pods_succeeded ?? 0
-  const k8sUnhealthy = k8sSnap?.pods_unhealthy ?? 0
-  const k8sValue = k8sAvailable && k8sSnap
-    ? k8sSucceeded > 0
-      ? `${k8sSnap.pods_running} ${copy.runningWord}`
-      : `${k8sSnap.pods_running} / ${k8sSnap.pods_total}`
-    : copy.unavailable
-  const k8sDetail = k8sAvailable && k8sSnap
-    ? `${k8sSnap.nodes_ready}/${k8sSnap.nodes_total} ${copy.nodesWord}${
-        k8sSucceeded > 0
-          ? ` · ${k8sSucceeded} ${copy.succeededWord}`
-          : ` · ${k8sSnap.warning_events} ${copy.warningsWord}`
-      }`
-    : undefined
+  const k8sTile = buildK8sTileProps(snapshot.kubernetes, k8sAvailable, copy)
+  const argoTile = buildArgoTileProps(snapshot.argocd, argocdAvailable, copy)
 
-  const go = (route: string) => navigate(pathFor(route))
+  const go = (route: string) => navigate(buildRouteWithPathFor(route, pathFor))
 
   return (
     <div className="space-y-4">
@@ -881,9 +1316,9 @@ export function InfraOverviewPage(_props: PluginPageProps) {
         />
         <StatTile
           label={copy.k8sTile}
-          value={k8sValue}
-          tone={k8sAvailable && k8sUnhealthy > 0 ? "warning" : "default"}
-          detail={k8sDetail}
+          value={k8sTile.value}
+          tone={k8sTile.tone}
+          detail={k8sTile.detail}
           role={k8sAvailable ? "link" : undefined}
           tabIndex={k8sAvailable ? 0 : undefined}
           onClick={k8sAvailable ? () => go("/p/kubernetes") : undefined}
@@ -892,25 +1327,9 @@ export function InfraOverviewPage(_props: PluginPageProps) {
         />
         <StatTile
           label={copy.argocdTile}
-          value={
-            argocdAvailable && snapshot.argocd
-              ? `${snapshot.argocd.synced} / ${snapshot.argocd.total}`
-              : copy.unavailable
-          }
-          tone={
-            argocdAvailable && snapshot.argocd
-              ? (snapshot.argocd.degraded ?? 0) > 0
-                ? "danger"
-                : (snapshot.argocd.out_of_sync ?? snapshot.argocd.total - snapshot.argocd.synced) > 0
-                  ? "warning"
-                  : "default"
-              : "default"
-          }
-          detail={
-            argocdAvailable && snapshot.argocd
-              ? `${snapshot.argocd.healthy}/${snapshot.argocd.total} ${copy.healthyWord}`
-              : undefined
-          }
+          value={argoTile.value}
+          tone={argoTile.tone}
+          detail={argoTile.detail}
           role={argocdAvailable ? "link" : undefined}
           tabIndex={argocdAvailable ? 0 : undefined}
           onClick={argocdAvailable ? () => go("/p/gitops_argocd") : undefined}
@@ -930,21 +1349,27 @@ export function InfraOverviewPage(_props: PluginPageProps) {
           }
           role={alertsAvailable ? "link" : undefined}
           tabIndex={alertsAvailable ? 0 : undefined}
-          onClick={alertsAvailable ? () => go("/p/observability") : undefined}
-          onKeyDown={alertsAvailable ? (e) => activateOnEnterOrSpace(e, () => go("/p/observability")) : undefined}
+          onClick={alertsAvailable ? () => go("/p/observability?tab=alerts") : undefined}
+          onKeyDown={alertsAvailable ? (e) => activateOnEnterOrSpace(e, () => go("/p/observability?tab=alerts")) : undefined}
           className={alertsAvailable ? "cursor-pointer transition-colors hover:border-accent/50" : undefined}
         />
       </StatGrid>
+
+      <DomainSummaryCards snapshot={snapshot} providerMap={providerMap} copy={copy} />
 
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
         <div className="flex flex-col gap-4 lg:col-span-7">
           <TopologyPanel
             hosts={snapshot.topology}
             copy={copy}
-            onOpenProxmox={() => go("/p/proxmox")}
-            onOpenK8s={() => go("/p/kubernetes")}
+            onOpenProxmox={(vmid) => go(vmid !== undefined ? `/p/proxmox?vmid=${vmid}` : "/p/proxmox")}
+            onOpenK8s={() => go("/p/kubernetes?tab=nodes")}
           />
-          <RecentAuditStrip entries={snapshot.recent_audit} copy={copy} />
+          <RecentAuditStrip
+            entries={snapshot.recent_audit}
+            copy={copy}
+            onOpenAudit={() => go("/p/ops_audit")}
+          />
         </div>
         <CatalogPanel
           items={filteredCatalog}
@@ -955,6 +1380,7 @@ export function InfraOverviewPage(_props: PluginPageProps) {
           copy={copy}
           onCategoryChange={setCategoryFilter}
           onSearchChange={setSearchQuery}
+          onNavigate={go}
         />
       </div>
     </div>

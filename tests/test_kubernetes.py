@@ -24,6 +24,7 @@ from reliaforge.plugins.contract import PluginState
 from reliaforge.plugins.manager import PluginManager
 from starlette.websockets import WebSocketDisconnect
 
+from reliaforge_plugins._shared.guards import RoleName
 from reliaforge_plugins.plugins.kubernetes.auth import (
     KubeConfigError,
     UnsupportedKubeAuthError,
@@ -220,6 +221,15 @@ def _k8s_get_fixtures() -> dict[str, Any]:
                     "spec": {
                         "hostnames": ["web.example.com"],
                         "parentRefs": [{"namespace": "gateway-system", "name": "main"}],
+                        "rules": [
+                            {
+                                "backendRefs": [
+                                    {"name": "web", "port": 80},
+                                    {"name": "web-canary", "port": 80},
+                                ]
+                            },
+                            {"backendRefs": [{"name": "web", "port": 80}]},
+                        ],
                     },
                     "status": {
                         "parents": [{"conditions": [{"type": "Accepted", "status": "True"}]}]
@@ -548,6 +558,7 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
         assert network["gateway_api_available"] is True
         assert network["cert_manager_available"] is True
         assert network["http_routes"][0]["accepted"] is True
+        assert network["http_routes"][0]["backend_refs"] == ["web", "web-canary"]
         assert network["certificates"][0]["ready"] is True
 
         storage = client.get("/api/v1/plugins/kubernetes/storage", headers=headers).json()
@@ -587,6 +598,17 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
             == 400
         )
 
+        # Capability interface check for infra_overview and observability (with CRDs enabled)
+        inv: Any = app.state.plugin_manager._services.get("kubernetes.inventory")
+        loop_net = asyncio.new_event_loop()
+        try:
+            cap_net = loop_net.run_until_complete(inv.get_network())
+        finally:
+            loop_net.close()
+        assert cap_net is not None
+        assert cap_net.gateway_api_available is True
+        assert cap_net.http_routes[0].backend_refs == ["web", "web-canary"]
+
         # Graceful 404 fallback when metrics, Gateway API, and cert-manager CRDs are absent
         kube_plugin._service._client._http._client._transport = _build_k8s_mock_transport(
             disable_optional_crds=True
@@ -599,13 +621,13 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
         assert degraded_net["http_routes"] == []
         assert degraded_net["certificates"] == []
 
-        # Capability interface check for infra_overview
-        inv: Any = app.state.plugin_manager._services.get("kubernetes.inventory")
+        # Capability interface check for infra_overview and unconfigured get_network()
         loop = asyncio.new_event_loop()
         try:
             cap_sum = loop.run_until_complete(inv.get_summary())
             cap_wk = loop.run_until_complete(inv.list_workloads())
             cap_pods = loop.run_until_complete(inv.list_pods())
+            cap_degraded_net = loop.run_until_complete(inv.get_network())
         finally:
             loop.close()
         assert cap_sum.counts.deployments == 1
@@ -614,6 +636,20 @@ def test_kubernetes_inventory_manifest_redaction_token_rotation_and_crd_fallback
         assert cap_pods[1].restarts == 1
         assert cap_pods[1].last_terminated_at == "2026-11-27T17:00:00Z"
         assert cap_pods[1].waiting_reason == "CrashLoopBackOff"
+        assert cap_degraded_net is not None
+        assert cap_degraded_net.gateway_api_available is False
+
+        # Unconfigured capability get_network() returns None cleanly
+        orig_client = kube_plugin._service._client
+        kube_plugin._service._client = None
+        try:
+            loop2 = asyncio.new_event_loop()
+            try:
+                assert loop2.run_until_complete(inv.get_network()) is None
+            finally:
+                loop2.close()
+        finally:
+            kube_plugin._service._client = orig_client
 
 
 def test_kubernetes_logs_sse_and_guarded_actions(
@@ -1331,3 +1367,1081 @@ def test_kubernetes_audit_fixes_kubeconfig_wss_tls_ca_rotation_sse_cronjob_event
         assert failed_exec.status_code == 503
         assert failed_exec.json()["detail"] == "audit_unavailable"
         assert len(captured_mutations) == mutations_before
+
+
+def _patch_role_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    import reliaforge.auth as rf_auth
+
+    orig_authenticate = rf_auth.authenticate_connection
+
+    class _RolePrincipal(rf_auth.ManagementPrincipal):
+        role: RoleName = "admin"
+
+    def wrapped_authenticate(conn: Any, app_settings: Any) -> rf_auth.ManagementPrincipal:
+        base = orig_authenticate(conn, app_settings)
+        role_val = str(conn.headers.get("x-test-role", "")).strip()
+        if role_val:
+            return _RolePrincipal(
+                identity=base.identity,
+                source=base.source,
+                role=cast(RoleName, role_val),
+            )
+        return base
+
+    monkeypatch.setattr(rf_auth, "authenticate_connection", wrapped_authenticate)
+
+
+def test_kubernetes_multi_cluster_targets_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValidationError, match="wildcard"):
+        KubernetesSettings(allowed_maintenance_nodes=["node-*"])
+
+    sa_dir = tmp_path / "sa-prod"
+    sa_dir.mkdir()
+    (sa_dir / "token").write_text("example-prod-token", encoding="utf-8")
+    targets_payload = [
+        {
+            "id": "prod-eu",
+            "label": "Prod EU",
+            "cluster_name": "prod-k3s",
+            "api_url": "https://prod.example.com:6443",
+            "service_account_dir": str(sa_dir),
+            "read_only": False,
+            "allowed_action_namespaces": ["default"],
+            "allowed_maintenance_nodes": ["prod-node-01"],
+            "enable_exec": True,
+            "exec_allowed_namespaces": ["default"],
+            "is_default": True,
+        },
+        {
+            "id": "staging",
+            "label": "Staging",
+            "cluster_name": "staging-k3s",
+            "api_url": "https://staging.example.com:6443",
+            "read_only": False,
+            "allowed_action_namespaces": ["staging-ns"],
+            "allowed_maintenance_nodes": ["stg-node-01"],
+            "enable_exec": False,
+        },
+    ]
+
+    # Validate both RELIAFORGE_KUBERNETES_TARGETS and RELIAFORGE_KUBERNETES_TARGETS_JSON
+    from reliaforge.plugins.settings import load_plugin_settings
+
+    monkeypatch.setenv("RELIAFORGE_KUBERNETES_TARGETS_JSON", json.dumps(targets_payload))
+    loaded_json_alias = load_plugin_settings(KubernetesSettings, "kubernetes")
+    assert [t.id for t in loaded_json_alias.parsed_targets()] == ["prod-eu", "staging"]
+    monkeypatch.delenv("RELIAFORGE_KUBERNETES_TARGETS_JSON")
+
+    monkeypatch.setenv("RELIAFORGE_KUBERNETES_TARGETS", json.dumps(targets_payload))
+    loaded_short_alias = load_plugin_settings(KubernetesSettings, "kubernetes")
+    assert [t.id for t in loaded_short_alias.parsed_targets()] == ["prod-eu", "staging"]
+
+    seen_hosts: list[tuple[str, str, str]] = []
+
+    def multi_handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        seen_hosts.append((request.method, host, request.url.path))
+        base = _k8s_get_fixtures()
+        if request.method == "GET":
+            if request.url.path == "/api/v1/nodes":
+                if host == "staging.example.com":
+                    return httpx.Response(503, json={"message": "staging unavailable"})
+                return httpx.Response(200, json=base["/api/v1/nodes"])
+            if request.url.path == "/api/v1/pods" and host == "staging.example.com":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "metadata": {"name": "stg-api-0", "namespace": "staging-ns"},
+                                "spec": {
+                                    "nodeName": "stg-node-01",
+                                    "containers": [{"name": "api"}],
+                                },
+                                "status": {"phase": "Running"},
+                            }
+                        ]
+                    },
+                )
+            if (
+                request.url.path == "/api/v1/namespaces/staging-ns/pods/stg-api-0"
+                and host == "staging.example.com"
+            ):
+                return httpx.Response(
+                    200,
+                    json={
+                        "metadata": {"name": "stg-api-0", "namespace": "staging-ns"},
+                        "spec": {"containers": [{"name": "api"}]},
+                    },
+                )
+            if request.url.path in base:
+                return httpx.Response(200, json=base[request.url.path])
+            return httpx.Response(404, json={"reason": "NotFound"})
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"status": "Success"})
+        return httpx.Response(404, json={"reason": "NotFound"})
+
+    settings, headers = _make_proxy_settings(enabled_plugins=["ops_audit", "kubernetes"])
+    app = create_app(settings)
+    kube_plugin: Any = app.state.plugin_manager._records["kubernetes"].instance
+    assert kube_plugin is not None
+    kube_plugin.http_transport = httpx.MockTransport(multi_handler)
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        targets_resp = client.get("/api/v1/plugins/kubernetes/targets", headers=headers)
+        assert targets_resp.status_code == 200
+        targets_body = targets_resp.json()
+        assert targets_body["default_target"] == "prod-eu"
+        assert [t["id"] for t in targets_body["targets"]] == ["prod-eu", "staging"]
+
+        prod_sum = client.get("/api/v1/plugins/kubernetes/summary", headers=headers)
+        assert prod_sum.status_code == 200
+        assert prod_sum.json()["cluster_name"] == "prod-k3s"
+
+        stg_pods = client.get(
+            "/api/v1/plugins/kubernetes/pods?target=staging",
+            headers=headers,
+        )
+        assert stg_pods.status_code == 200
+        assert stg_pods.json()["pods"][0]["name"] == "stg-api-0"
+        assert ("GET", "staging.example.com", "/api/v1/pods") in seen_hosts
+
+        assert (
+            client.get(
+                "/api/v1/plugins/kubernetes/summary?target=missing-cluster",
+                headers=headers,
+            ).status_code
+            == 404
+        )
+        with pytest.raises(WebSocketDisconnect) as missing_ws:
+            with client.websocket_connect(
+                "/api/v1/plugins/kubernetes/ws/pods/default/web-abc/exec?target=missing-cluster",
+                headers=headers,
+            ):
+                pass
+        assert missing_ws.value.code == 1008
+
+        # Cross-target action token isolation: token issued for staging fails on default (prod-eu)
+        stg_preview = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview?target=staging",
+            json={
+                "action": "delete_pod",
+                "namespace": "staging-ns",
+                "kind": "Pod",
+                "name": "stg-api-0",
+            },
+            headers=headers,
+        )
+        assert stg_preview.status_code == 200
+        stg_token = stg_preview.json()["token"]
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/execute?target=prod-eu",
+                json={"token": stg_token},
+                headers=headers,
+            ).status_code
+            == 404
+        )
+        stg_exec = client.post(
+            "/api/v1/plugins/kubernetes/actions/execute?target=staging",
+            json={"token": stg_token},
+            headers=headers,
+        )
+        assert stg_exec.status_code == 200
+        expected_del = (
+            "DELETE",
+            "staging.example.com",
+            "/api/v1/namespaces/staging-ns/pods/stg-api-0",
+        )
+        assert expected_del in seen_hosts
+
+        # Refresh staging health -> fails -> plugin health degraded + target status degraded
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(kube_plugin.resolve_service("staging").refresh_health())
+        finally:
+            loop.close()
+        plugin_health = client.get("/api/v1/plugins/kubernetes").json()["health"]
+        assert plugin_health["status"] == "degraded"
+        assert "staging.example.com" not in json.dumps(plugin_health)
+        targets_json = client.get(
+            "/api/v1/plugins/kubernetes/targets",
+            headers=headers,
+        ).json()["targets"]
+        targets_after = {t["id"]: t for t in targets_json}
+        assert targets_after["staging"]["status"] == "degraded"
+
+
+def test_kubernetes_rbac_enforcement_and_exec_close_stats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_sa_env(
+        monkeypatch,
+        tmp_path,
+        read_only=False,
+        allowed_namespaces=["default"],
+        enable_exec=True,
+        exec_namespaces=["default"],
+    )
+    monkeypatch.setenv("RELIAFORGE_KUBERNETES_ALLOWED_MAINTENANCE_NODES", json.dumps(["node-01"]))
+    _patch_role_auth(monkeypatch)
+    settings, base_headers = _make_proxy_settings(enabled_plugins=["ops_audit", "kubernetes"])
+    inner_app = create_app(settings)
+    kube_plugin: Any = inner_app.state.plugin_manager._records["kubernetes"].instance
+    assert kube_plugin is not None
+    kube_plugin.http_transport = _build_k8s_mock_transport()
+
+    viewer_headers = {**base_headers, "x-test-role": "viewer"}
+    operator_headers = {**base_headers, "x-test-role": "operator"}
+    admin_headers = {**base_headers, "x-test-role": "admin"}
+
+    with TestClient(inner_app, client=("127.0.0.1", 50000)) as client:
+        # Viewer blocked (403) on standard write preview/execute & drain & WS exec (1008)
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/preview",
+                json={
+                    "action": "delete_pod",
+                    "namespace": "default",
+                    "kind": "Pod",
+                    "name": "web-abc",
+                },
+                headers=viewer_headers,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/execute",
+                json={"token": "example-nonexistent-token-123456"},
+                headers=viewer_headers,
+            ).status_code
+            == 403
+        )
+        with pytest.raises(WebSocketDisconnect) as viewer_ws:
+            with client.websocket_connect(
+                "/api/v1/plugins/kubernetes/ws/pods/default/web-abc/exec?shell=/bin/sh",
+                headers=viewer_headers,
+            ):
+                pass
+        assert viewer_ws.value.code == 1008
+
+        # Operator allowed on cordon/delete_pod, blocked (403) on drain preview and WS exec (1008)
+        op_cordon = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview",
+            json={"action": "cordon", "kind": "Node", "name": "node-01"},
+            headers=operator_headers,
+        )
+        assert op_cordon.status_code == 200
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/execute",
+                json={"token": op_cordon.json()["token"]},
+                headers=operator_headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/preview",
+                json={"action": "drain", "kind": "Node", "name": "node-01"},
+                headers=operator_headers,
+            ).status_code
+            == 403
+        )
+        with pytest.raises(WebSocketDisconnect) as op_ws:
+            with client.websocket_connect(
+                "/api/v1/plugins/kubernetes/ws/pods/default/web-abc/exec?shell=/bin/sh",
+                headers=operator_headers,
+            ):
+                pass
+        assert op_ws.value.code == 1008
+
+        # Admin previews drain, but downgraded operator cannot execute that drain token (403)
+        admin_drain = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview",
+            json={"action": "drain", "kind": "Node", "name": "node-01"},
+            headers=admin_headers,
+        )
+        assert admin_drain.status_code == 200
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/execute",
+                json={"token": admin_drain.json()["token"]},
+                headers=operator_headers,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/execute",
+                json={"token": admin_drain.json()["token"]},
+                headers=admin_headers,
+            ).status_code
+            == 200
+        )
+
+        # Exec session close records duration_seconds, bytes_in, bytes_out in audit metadata/reason
+        _run_k8s_ws_session(
+            client=client,
+            kube_plugin=kube_plugin,
+            headers=admin_headers,
+            subprotocol="v5.channel.k8s.io",
+            emit_exit_status=False,
+        )
+        recorder: Any = inner_app.state.plugin_manager._services.get("ops_audit.recorder")
+        assert recorder is not None
+        loop = asyncio.new_event_loop()
+        try:
+            raw_entries = loop.run_until_complete(recorder.query(plugin_id="kubernetes", limit=50))
+        finally:
+            loop.close()
+        closed_exec = [e for e in raw_entries if e.action == "pod.exec" and e.outcome == "closed"]
+        assert len(closed_exec) >= 1
+        latest_closed = closed_exec[0]
+        assert latest_closed.metadata["bytes_in"] == len(b"ls -la\n")
+        assert latest_closed.metadata["bytes_out"] == len(b"stdout-hello") + len(b"stderr-warn")
+        assert isinstance(latest_closed.metadata["duration_seconds"], (int, float))
+        assert latest_closed.reason is not None and "duration" in latest_closed.reason
+
+        http_entries = client.get(
+            "/api/v1/plugins/ops_audit/entries?plugin_id=kubernetes",
+            headers=admin_headers,
+        ).json()["entries"]
+        assert any(
+            e["action_id"] == "pod.exec" and "duration" in e["summary"] for e in http_entries
+        )
+
+
+def _diag_mock_transport() -> httpx.MockTransport:
+    def diag_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/namespaces/default/pods/crash-pod":
+            return httpx.Response(
+                200,
+                json={
+                    "metadata": {"name": "crash-pod", "namespace": "default"},
+                    "spec": {
+                        "nodeName": "node-01",
+                        "containers": [{"name": "api"}, {"name": "sidecar"}],
+                    },
+                    "status": {
+                        "phase": "Running",
+                        "containerStatuses": [
+                            {
+                                "name": "api",
+                                "ready": False,
+                                "restartCount": 4,
+                                "state": {
+                                    "waiting": {
+                                        "reason": "CrashLoopBackOff",
+                                        "message": "back-off 40s restarting failed container",
+                                    }
+                                },
+                                "lastState": {
+                                    "terminated": {
+                                        "reason": "OOMKilled",
+                                        "exitCode": 137,
+                                        "signal": 9,
+                                        "finishedAt": "2026-11-28T10:00:00Z",
+                                        "message": "Killed due to OOM",
+                                    }
+                                },
+                            },
+                            {
+                                "name": "sidecar",
+                                "ready": True,
+                                "restartCount": 0,
+                                "state": {"running": {"startedAt": "2026-11-28T09:50:00Z"}},
+                            },
+                        ],
+                    },
+                },
+            )
+        if path == "/api/v1/namespaces/default/events":
+            return httpx.Response(404, json={"reason": "NotFound"})
+        if path == "/api/v1/events":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {"namespace": "default"},
+                            "type": "Warning",
+                            "reason": "Unhealthy",
+                            "involvedObject": {"kind": "Pod", "name": "crash-pod"},
+                            "message": "Readiness probe failed: HTTP 500",
+                            "count": 3,
+                            "lastTimestamp": "2026-11-28T10:01:00Z",
+                        },
+                        {
+                            "metadata": {"namespace": "default"},
+                            "type": "Normal",
+                            "reason": "Started",
+                            "involvedObject": {"kind": "Pod", "name": "crash-pod"},
+                            "message": "Started container api",
+                            "count": 1,
+                            "lastTimestamp": "2026-11-28T09:59:00Z",
+                        },
+                        {
+                            "metadata": {"namespace": "default"},
+                            "type": "Warning",
+                            "reason": "Failed",
+                            "involvedObject": {"kind": "Pod", "name": "other-pod"},
+                            "message": "Should be filtered out",
+                            "count": 1,
+                            "lastTimestamp": "2026-11-28T10:02:00Z",
+                        },
+                    ]
+                },
+            )
+        if path == "/apis/apps/v1/namespaces/default/deployments/api":
+            return httpx.Response(
+                200,
+                json={
+                    "metadata": {"name": "api", "namespace": "default"},
+                    "spec": {"selector": {"matchLabels": {"app": "api"}}},
+                },
+            )
+        if path == "/api/v1/namespaces/default/pods":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {
+                                "name": "api-7d9f8c6b5d-alpha",
+                                "namespace": "default",
+                                "labels": {"app": "api"},
+                            },
+                            "spec": {"containers": [{"name": "api"}]},
+                            "status": {
+                                "phase": "Running",
+                                "containerStatuses": [
+                                    {
+                                        "name": "api",
+                                        "ready": True,
+                                        "restartCount": 2,
+                                        "lastState": {
+                                            "terminated": {
+                                                "reason": "Error",
+                                                "exitCode": 1,
+                                                "finishedAt": "2026-11-28T10:00:00Z",
+                                            }
+                                        },
+                                    }
+                                ],
+                            },
+                        },
+                        {
+                            "metadata": {
+                                "name": "api-7d9f8c6b5d-bravo",
+                                "namespace": "default",
+                                "labels": {"app": "api"},
+                            },
+                            "spec": {"containers": [{"name": "api"}]},
+                            "status": {"phase": "Running"},
+                        },
+                        {
+                            "metadata": {
+                                "name": "unrelated-pod",
+                                "namespace": "default",
+                                "labels": {"app": "other"},
+                            },
+                            "spec": {"containers": [{"name": "other"}]},
+                            "status": {"phase": "Running"},
+                        },
+                    ]
+                },
+            )
+        if path == "/api/v1/namespaces/default/pods/api-7d9f8c6b5d-alpha/log":
+            return httpx.Response(200, text="alpha-line-1\nalpha-line-2\n")
+        if path == "/api/v1/namespaces/default/pods/api-7d9f8c6b5d-bravo/log":
+            if "follow=true" in str(request.url.query):
+                return httpx.Response(200, text="bravo-stream-1\n")
+            return httpx.Response(400, json={"message": "container creating"})
+        return cast(httpx.Response, _build_k8s_mock_transport().handler(request))
+
+    return httpx.MockTransport(diag_handler)
+
+
+def test_kubernetes_pod_diagnostics_and_workload_aggregated_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_sa_env(monkeypatch, tmp_path, read_only=True)
+    settings, headers = _make_proxy_settings(enabled_plugins=["kubernetes"])
+    cancelled_streams = 0
+
+    app = create_app(settings)
+    kube_plugin: Any = app.state.plugin_manager._records["kubernetes"].instance
+    assert kube_plugin is not None
+    kube_plugin.http_transport = _diag_mock_transport()
+    kube_plugin.sse_ping_interval = 0.05
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        pods = client.get(
+            "/api/v1/plugins/kubernetes/pods?namespace=default",
+            headers=headers,
+        ).json()
+        by_name = {p["name"]: p for p in pods["pods"]}
+        assert by_name["api-7d9f8c6b5d-alpha"]["last_exit_code"] == 1
+        assert by_name["api-7d9f8c6b5d-alpha"]["last_termination_reason"] == "Error"
+        assert by_name["api-7d9f8c6b5d-alpha"]["has_previous_logs"] is True
+
+        diag_resp = client.get(
+            "/api/v1/plugins/kubernetes/pods/default/crash-pod/diagnostics",
+            headers=headers,
+        )
+        assert diag_resp.status_code == 200
+        diag = diag_resp.json()
+        assert diag["restart_count"] == 4
+        assert diag["has_previous_logs"] is True
+        assert diag["containers"][0]["state"] == "waiting"
+        assert diag["containers"][0]["waiting_reason"] == "CrashLoopBackOff"
+        assert diag["containers"][0]["last_state"] == {
+            "reason": "OOMKilled",
+            "exit_code": 137,
+            "signal": 9,
+            "finished_at": "2026-11-28T10:00:00Z",
+            "message": "Killed due to OOM",
+        }
+        assert [e["reason"] for e in diag["probe_events"]] == ["Unhealthy"]
+        assert [e["reason"] for e in diag["recent_events"]] == ["Unhealthy", "Started"]
+
+        inv: Any = app.state.plugin_manager._services.get("kubernetes.inventory")
+        loop = asyncio.new_event_loop()
+        try:
+            cap_events = loop.run_until_complete(inv.list_events(namespace="default"))
+            cap_diag = loop.run_until_complete(inv.get_pod_diagnostics("default", "crash-pod"))
+        finally:
+            loop.close()
+        assert len(cap_events) >= 2
+        assert cap_diag is not None and cap_diag.pod == "crash-pod"
+
+        wk_logs = client.get(
+            "/api/v1/plugins/kubernetes/workloads/Deployment/default/api/logs?tail_lines=50",
+            headers=headers,
+        )
+        assert wk_logs.status_code == 200
+        wk_body = wk_logs.json()
+        assert wk_body["pods"] == ["api-7d9f8c6b5d-alpha", "api-7d9f8c6b5d-bravo"]
+        assert wk_body["lines"][0] == {
+            "pod": "api-7d9f8c6b5d-alpha",
+            "source": "alpha",
+            "container": "api",
+            "line": "alpha-line-1",
+        }
+
+        assert (
+            client.get(
+                "/api/v1/plugins/kubernetes/workloads/CronJob/default/nightly/logs",
+                headers=headers,
+            ).status_code
+            == 400
+        )
+
+        sse = client.get(
+            "/api/v1/plugins/kubernetes/workloads/Deployment/default/api/logs/stream",
+            headers=headers,
+        )
+        assert sse.status_code == 200
+        assert "event: log" in sse.text
+        assert '"source": "alpha"' in sse.text
+        assert '"source": "bravo"' in sse.text
+        assert "event: end" in sse.text
+
+        # Verify client disconnect cancels upstream workload log tasks cleanly
+        from reliaforge_plugins.plugins.kubernetes.diagnostics import stream_multiplexed_pod_logs
+
+        class _SlowStreamResponse:
+            async def aiter_lines(self) -> AsyncIterator[str]:
+                yield "first-line"
+                await asyncio.sleep(10)
+
+        class _SlowClient:
+            @contextlib.asynccontextmanager
+            async def stream_lines(self, *_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
+                nonlocal cancelled_streams
+                try:
+                    yield _SlowStreamResponse()
+                except asyncio.CancelledError:
+                    cancelled_streams += 1
+                    raise
+
+        async def _verify_disconnect() -> None:
+            stream = stream_multiplexed_pod_logs(
+                cast(Any, _SlowClient()),
+                namespace="default",
+                pod_targets=[("p1", "app"), ("p2", "app")],
+                tail_lines=10,
+                previous=False,
+            )
+            first = await anext(stream)
+            assert "first-line" in first
+            await cast(Any, stream).aclose()
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_verify_disconnect())
+        finally:
+            loop.close()
+        assert cancelled_streams == 2
+
+
+def test_kubernetes_node_maintenance_and_pvc_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_sa_env(
+        monkeypatch,
+        tmp_path,
+        read_only=False,
+        allowed_namespaces=["default"],
+    )
+    monkeypatch.setenv("RELIAFORGE_KUBERNETES_ALLOWED_MAINTENANCE_NODES", json.dumps(["node-01"]))
+    settings, headers = _make_proxy_settings(enabled_plugins=["ops_audit", "kubernetes"])
+    recorded_mutations: list[tuple[str, str, Any]] = []
+
+    def maint_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET":
+            if path == "/api/v1/nodes":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "node-01",
+                                    "labels": {"node-role.kubernetes.io/control-plane": ""},
+                                },
+                                "spec": {
+                                    "unschedulable": False,
+                                    "taints": [
+                                        {
+                                            "key": "node.example.com/gpu",
+                                            "value": "true",
+                                            "effect": "NoSchedule",
+                                        }
+                                    ],
+                                },
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "nodeInfo": {"kubeletVersion": "v1.35.5+k3s1"},
+                                    "addresses": [
+                                        {"type": "InternalIP", "address": "198.51.100.10"}
+                                    ],
+                                    "capacity": {"cpu": "8", "memory": "16Gi"},
+                                },
+                            },
+                            {
+                                "metadata": {"name": "node-02"},
+                                "spec": {"unschedulable": True},
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "nodeInfo": {"kubeletVersion": "v1.35.5+k3s1"},
+                                    "addresses": [
+                                        {"type": "InternalIP", "address": "198.51.100.11"}
+                                    ],
+                                    "capacity": {"cpu": "4", "memory": "8Gi"},
+                                },
+                            },
+                        ]
+                    },
+                )
+            if path == "/api/v1/pods":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "metadata": {"name": "web-abc", "namespace": "default"},
+                                "spec": {"nodeName": "node-01"},
+                                "status": {"phase": "Running"},
+                            },
+                            {
+                                "metadata": {
+                                    "name": "ds-agent",
+                                    "namespace": "kube-system",
+                                    "ownerReferences": [{"kind": "DaemonSet", "name": "fluentbit"}],
+                                },
+                                "spec": {"nodeName": "node-01"},
+                                "status": {"phase": "Running"},
+                            },
+                            {
+                                "metadata": {
+                                    "name": "kube-proxy-mirror",
+                                    "namespace": "kube-system",
+                                    "annotations": {"kubernetes.io/config.mirror": "hash1"},
+                                },
+                                "spec": {"nodeName": "node-01"},
+                                "status": {"phase": "Running"},
+                            },
+                            {
+                                "metadata": {"name": "done-job", "namespace": "default"},
+                                "spec": {"nodeName": "node-01"},
+                                "status": {"phase": "Succeeded"},
+                            },
+                            {
+                                "metadata": {"name": "other-node-pod", "namespace": "default"},
+                                "spec": {"nodeName": "node-02"},
+                                "status": {"phase": "Running"},
+                            },
+                        ]
+                    },
+                )
+            if path == "/api/v1/nodes/node-01/proxy/stats/summary":
+                return httpx.Response(
+                    200,
+                    json={
+                        "pods": [
+                            {
+                                "podRef": {"name": "web-abc", "namespace": "default"},
+                                "volume": [
+                                    {
+                                        "name": "data",
+                                        "pvcRef": {"name": "data", "namespace": "default"},
+                                        "capacityBytes": 1000,
+                                        "usedBytes": 250,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if path == "/api/v1/nodes/node-02/proxy/stats/summary":
+                return httpx.Response(403, json={"reason": "Forbidden"})
+        return cast(
+            httpx.Response,
+            _build_k8s_mock_transport(recorded_mutations=recorded_mutations).handler(request),
+        )
+
+    app = create_app(settings)
+    kube_plugin: Any = app.state.plugin_manager._records["kubernetes"].instance
+    assert kube_plugin is not None
+    kube_plugin.http_transport = httpx.MockTransport(maint_handler)
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        nodes = client.get("/api/v1/plugins/kubernetes/nodes", headers=headers)
+        assert nodes.status_code == 200
+        node_map = {n["name"]: n for n in nodes.json()["nodes"]}
+        assert node_map["node-01"]["pod_count"] == 4
+        assert node_map["node-01"]["taints"] == ["node.example.com/gpu=true:NoSchedule"]
+        assert node_map["node-01"]["conditions"] == ["Ready=True"]
+        assert node_map["node-01"]["allowed_actions"] == ["cordon", "drain"]
+        assert node_map["node-02"]["unschedulable"] is True
+        assert node_map["node-02"]["allowed_actions"] == []
+
+        # Unlisted node rejected 403 and audited denied
+        denied_node = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview",
+            json={"action": "cordon", "kind": "Node", "name": "node-02"},
+            headers=headers,
+        )
+        assert denied_node.status_code == 403
+
+        # Wrong action/kind shapes -> 400
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/preview",
+                json={"action": "scale", "kind": "Node", "name": "node-01", "replicas": 1},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/v1/plugins/kubernetes/actions/preview",
+                json={
+                    "action": "cordon",
+                    "namespace": "default",
+                    "kind": "Deployment",
+                    "name": "web",
+                },
+                headers=headers,
+            ).status_code
+            == 400
+        )
+
+        # Cordon & uncordon
+        for act in ("cordon", "uncordon"):
+            pv = client.post(
+                "/api/v1/plugins/kubernetes/actions/preview",
+                json={"action": act, "kind": "Node", "name": "node-01"},
+                headers=headers,
+            )
+            assert pv.status_code == 200
+            ex = client.post(
+                "/api/v1/plugins/kubernetes/actions/execute",
+                json={"token": pv.json()["token"]},
+                headers=headers,
+            )
+            assert ex.status_code == 200
+            assert ex.json()["details"] == {"unschedulable": act == "cordon"}
+
+        # Drain cordons node-01, evicts web-abc, skips DaemonSet/mirror/Succeeded
+        pv_drain = client.post(
+            "/api/v1/plugins/kubernetes/actions/preview",
+            json={"action": "drain", "kind": "Node", "name": "node-01"},
+            headers=headers,
+        )
+        assert pv_drain.status_code == 200
+        ex_drain = client.post(
+            "/api/v1/plugins/kubernetes/actions/execute",
+            json={"token": pv_drain.json()["token"]},
+            headers=headers,
+        )
+        assert ex_drain.status_code == 200
+        drain_details = ex_drain.json()["details"]
+        assert drain_details["cordoned"] is True
+        assert drain_details["evicted"] == ["default/web-abc"]
+        assert set(drain_details["skipped"]) == {
+            "kube-system/ds-agent",
+            "kube-system/kube-proxy-mirror",
+            "default/done-job",
+        }
+        assert (
+            "POST",
+            "/api/v1/namespaces/default/pods/web-abc/eviction",
+            {
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": {"name": "web-abc", "namespace": "default"},
+            },
+        ) in recorded_mutations
+
+        # PVC usage populated from node-01 stats/summary while node-02 403 is ignored cleanly
+        storage = client.get("/api/v1/plugins/kubernetes/storage", headers=headers)
+        assert storage.status_code == 200
+        pvc = storage.json()["pvcs"][0]
+        assert pvc["capacity_bytes"] == 1000
+        assert pvc["used_bytes"] == 250
+        assert pvc["used_percent"] == 25.0
+
+
+def test_kubernetes_pvc_shared_fs_failed_job_diagnostics_and_events_sorting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_sa_env(monkeypatch, tmp_path, read_only=True)
+    settings, headers = _make_proxy_settings(enabled_plugins=["kubernetes"])
+    captured_event_queries: list[str] = []
+
+    def wave_b_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method != "GET":
+            return httpx.Response(404, json={"reason": "NotFound"})
+        if path == "/api/v1/persistentvolumeclaims":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {"name": "app-local", "namespace": "default"},
+                            "spec": {
+                                "storageClassName": "local-path",
+                                "resources": {"requests": {"storage": "2Gi"}},
+                            },
+                            "status": {"phase": "Bound", "capacity": {"storage": "2Gi"}},
+                        },
+                        {
+                            "metadata": {"name": "media-nfs", "namespace": "media"},
+                            "spec": {"storageClassName": "nfs-pool"},
+                            "status": {"phase": "Bound", "capacity": {"storage": "2Ti"}},
+                        },
+                        {
+                            "metadata": {"name": "csi-vol", "namespace": "default"},
+                            "spec": {"storageClassName": "csi-block"},
+                            "status": {"phase": "Bound", "capacity": {"storage": "10Gi"}},
+                        },
+                    ]
+                },
+            )
+        if path == "/api/v1/nodes/node-01/proxy/stats/summary":
+            return httpx.Response(
+                200,
+                json={
+                    "pods": [
+                        {
+                            "podRef": {"name": "app-0", "namespace": "default"},
+                            "volume": [
+                                {
+                                    "name": "local",
+                                    "pvcRef": {"name": "app-local", "namespace": "default"},
+                                    "capacityBytes": 315 * 1024**3,
+                                    "usedBytes": 202 * 1024**3,
+                                },
+                                {
+                                    "name": "csi",
+                                    "pvcRef": {"name": "csi-vol", "namespace": "default"},
+                                    "capacityBytes": 10 * 1024**3,
+                                    "usedBytes": 3 * 1024**3,
+                                },
+                            ],
+                        },
+                        {
+                            "podRef": {"name": "media-0", "namespace": "media"},
+                            "volume": [
+                                {
+                                    "name": "nfs",
+                                    "pvcRef": {"name": "media-nfs", "namespace": "media"},
+                                    "capacityBytes": 11 * 1024**4,
+                                    "usedBytes": 3 * 1024**4,
+                                }
+                            ],
+                        },
+                    ]
+                },
+            )
+        if path == "/api/v1/pods":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {"name": "job-failed-abc", "namespace": "default"},
+                            "spec": {"nodeName": "node-01", "containers": [{"name": "runner"}]},
+                            "status": {
+                                "phase": "Failed",
+                                "containerStatuses": [
+                                    {
+                                        "name": "runner",
+                                        "ready": False,
+                                        "restartCount": 0,
+                                        "state": {
+                                            "terminated": {
+                                                "exitCode": 2,
+                                                "reason": "Error",
+                                                "signal": 15,
+                                                "finishedAt": "2026-11-29T08:00:00Z",
+                                                "message": "migration failed",
+                                            }
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        if path == "/api/v1/namespaces/default/pods/job-failed-abc":
+            return httpx.Response(
+                200,
+                json={
+                    "metadata": {"name": "job-failed-abc", "namespace": "default"},
+                    "spec": {"nodeName": "node-01", "containers": [{"name": "runner"}]},
+                    "status": {
+                        "phase": "Failed",
+                        "containerStatuses": [
+                            {
+                                "name": "runner",
+                                "ready": False,
+                                "restartCount": 0,
+                                "state": {
+                                    "terminated": {
+                                        "exitCode": 2,
+                                        "reason": "Error",
+                                        "signal": 15,
+                                        "finishedAt": "2026-11-29T08:00:00Z",
+                                        "message": "migration failed",
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                },
+            )
+        if path == "/api/v1/events":
+            captured_event_queries.append(str(request.url.query))
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "metadata": {"namespace": "alpha"},
+                            "type": "Warning",
+                            "reason": "OldWarn",
+                            "involvedObject": {"kind": "Pod", "name": "p1"},
+                            "message": "older alpha event",
+                            "count": 1,
+                            "lastTimestamp": "2026-11-29T06:00:00Z",
+                        },
+                        {
+                            "metadata": {"namespace": "zeta"},
+                            "type": "Warning",
+                            "reason": "NewestWarn",
+                            "involvedObject": {"kind": "Pod", "name": "p2"},
+                            "message": "newest zeta event",
+                            "count": 3,
+                            "lastTimestamp": "2026-11-29T09:30:00.250Z",
+                        },
+                        {
+                            "metadata": {"namespace": "middle"},
+                            "type": "Warning",
+                            "reason": "MidWarn",
+                            "involvedObject": {"kind": "Pod", "name": "p3"},
+                            "message": "middle event",
+                            "count": 2,
+                            "lastTimestamp": "2026-11-29T08:15:00Z",
+                        },
+                    ]
+                },
+            )
+        if path == "/api/v1/namespaces/default/events":
+            return httpx.Response(200, json={"items": []})
+        return cast(httpx.Response, _build_k8s_mock_transport().handler(request))
+
+    app = create_app(settings)
+    kube_plugin: Any = app.state.plugin_manager._records["kubernetes"].instance
+    assert kube_plugin is not None
+    kube_plugin.http_transport = httpx.MockTransport(wave_b_handler)
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        storage = client.get("/api/v1/plugins/kubernetes/storage", headers=headers).json()
+        pvc_by_name = {p["name"]: p for p in storage["pvcs"]}
+        assert pvc_by_name["app-local"]["shared_fs"] is True
+        assert pvc_by_name["app-local"]["requested_bytes"] == 2 * 1024**3
+        assert pvc_by_name["app-local"]["fs_capacity_bytes"] == 315 * 1024**3
+        assert pvc_by_name["media-nfs"]["shared_fs"] is True
+        assert pvc_by_name["media-nfs"]["requested_bytes"] == 2 * 1024**4
+        assert pvc_by_name["media-nfs"]["fs_capacity_bytes"] == 11 * 1024**4
+        assert pvc_by_name["csi-vol"]["shared_fs"] is False
+        assert pvc_by_name["csi-vol"]["fs_capacity_bytes"] is None
+        assert pvc_by_name["csi-vol"]["requested_bytes"] == 10 * 1024**3
+
+        pods = client.get("/api/v1/plugins/kubernetes/pods", headers=headers).json()["pods"]
+        failed_pod = pods[0]
+        assert failed_pod["last_exit_code"] == 2
+        assert failed_pod["last_termination_reason"] == "Error"
+        assert failed_pod["last_terminated_at"] == "2026-11-29T08:00:00Z"
+        assert failed_pod["has_previous_logs"] is False
+
+        diag = client.get(
+            "/api/v1/plugins/kubernetes/pods/default/job-failed-abc/diagnostics",
+            headers=headers,
+        ).json()
+        assert diag["restart_count"] == 0
+        assert diag["has_previous_logs"] is False
+        assert diag["containers"][0]["state"] == "terminated"
+        assert diag["containers"][0]["has_previous_logs"] is False
+        expected_term = {
+            "reason": "Error",
+            "exit_code": 2,
+            "signal": 15,
+            "finished_at": "2026-11-29T08:00:00Z",
+            "message": "migration failed",
+        }
+        assert diag["containers"][0]["terminated_state"] == expected_term
+        assert diag["containers"][0]["last_state"] == expected_term
+
+        ev = client.get(
+            "/api/v1/plugins/kubernetes/events?type=Warning&limit=2",
+            headers=headers,
+        ).json()["events"]
+        assert [e["reason"] for e in ev] == ["NewestWarn", "MidWarn"]
+        assert all("limit=" not in q for q in captured_event_queries)

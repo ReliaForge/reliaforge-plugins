@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from reliaforge.plugins.contract import BasePlugin, HealthStatus, PluginHealth, PluginManifest
 
+from .hubble import HubbleClientProtocol
 from .router import create_router
 from .service import ObservabilityService
 from .settings import ObservabilitySettings
@@ -17,13 +18,25 @@ class Plugin(BasePlugin):
     def __init__(self, manifest: PluginManifest) -> None:
         super().__init__(manifest)
         self.service: ObservabilityService | None = None
+        self._custom_hubble_client: HubbleClientProtocol | None = None
         self.router = create_router(self)
+
+    def set_hubble_client(self, client: HubbleClientProtocol | None) -> None:
+        """Inject a custom Hubble Relay client (primarily for isolated tests)."""
+
+        self._custom_hubble_client = client
+        if self.service is not None:
+            self.service.set_clients(hubble_client=client)
 
     async def _on_initialize(self) -> None:
         if self.context is None:
             raise RuntimeError("plugin context is unavailable")
         settings = self.context.get_settings(ObservabilitySettings)
-        service = ObservabilityService(settings)
+        service = ObservabilityService(
+            settings,
+            context=self.context,
+            hubble_client=self._custom_hubble_client,
+        )
         self.service = service
         self.context.register_service("observability.logs", service)
         self.context.register_service("observability.metrics", service)

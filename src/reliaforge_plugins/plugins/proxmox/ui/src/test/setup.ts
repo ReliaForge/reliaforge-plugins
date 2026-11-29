@@ -211,7 +211,7 @@ const sdkModule = {
                 createElement(
                   "tr",
                   { key: rowKey(row), onClick: onRowClick ? () => onRowClick(row) : undefined },
-                  columns.map((c) => createElement("td", { key: c.id }, c.cell(row))),
+                  columns.map((c) => createElement("td", { key: c.id, "data-col-id": c.id }, c.cell(row))),
                 ),
               ),
             ),
@@ -224,8 +224,33 @@ const sdkModule = {
   StatusDot: MockStatus,
   RelativeTime: ({ value }: { value: string | number | Date | null | undefined }) =>
     createElement("time", { title: value ? String(value) : undefined }, value ? String(value) : "—"),
-  StatGrid: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) =>
-    createElement("div", rest, children),
+  StatGrid: ({
+    children,
+    columns,
+    className,
+    ...rest
+  }: {
+    children?: ReactNode
+    columns?: number
+    className?: string
+    [k: string]: unknown
+  }) => {
+    const colClass =
+      columns === 2
+        ? "grid gap-3 grid-cols-1 sm:grid-cols-2"
+        : columns === 3
+          ? "grid gap-3 grid-cols-1 sm:grid-cols-3"
+          : "grid gap-3"
+    return createElement(
+      "div",
+      {
+        "data-columns": columns !== undefined ? String(columns) : undefined,
+        className: className ? `${colClass} ${className}` : colClass,
+        ...rest,
+      },
+      children,
+    )
+  },
   StatTile: ({
     label,
     value,
@@ -248,8 +273,14 @@ const sdkModule = {
       createElement("div", null, value, chart ?? null),
       detail ? createElement("div", null, detail) : null,
     ),
-  Sparkline: ({ label, values }: { label?: string; values: number[] }) =>
-    createElement("svg", { role: label ? "img" : undefined, "aria-label": label, "data-points": values.length }),
+  Sparkline: ({ label, values, min, max }: { label?: string; values: number[]; min?: number; max?: number }) =>
+    createElement("svg", {
+      role: label ? "img" : undefined,
+      "aria-label": label,
+      "data-points": values.length,
+      "data-min": min !== undefined ? String(min) : undefined,
+      "data-max": max !== undefined ? String(max) : undefined,
+    }),
   ConfirmActionDialog: ({
     open,
     request,
@@ -257,7 +288,14 @@ const sdkModule = {
     onCancel,
   }: {
     open: boolean
-    request: { title: string; description: string; confirmButtonLabel?: string; cancelButtonLabel?: string } | null
+    request: {
+      title: string
+      description: string
+      warningBanner?: string
+      details?: Array<{ label: string; value: string }>
+      confirmButtonLabel?: string
+      cancelButtonLabel?: string
+    } | null
     onConfirm: () => void
     onCancel: () => void
   }) => {
@@ -267,6 +305,10 @@ const sdkModule = {
       { role: "dialog" },
       createElement("h2", null, request.title),
       createElement("p", null, request.description),
+      request.warningBanner ? createElement("div", { role: "alert" }, request.warningBanner) : null,
+      request.details
+        ? request.details.map((d) => createElement("div", { key: d.label }, `${d.label}: ${d.value}`))
+        : null,
       createElement("button", { type: "button", onClick: onCancel }, request.cancelButtonLabel ?? "Cancel"),
       createElement("button", { type: "button", onClick: onConfirm }, request.confirmButtonLabel ?? "Confirm"),
     )

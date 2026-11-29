@@ -6,9 +6,9 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Annotated, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, status
-from reliaforge.auth import ManagementPrincipal, current_principal
+from reliaforge.auth import ManagementPrincipal
 
-from reliaforge_plugins._shared.guards import require_running
+from reliaforge_plugins._shared.guards import require_admin, require_operator, require_running
 from reliaforge_plugins._shared.intents import (
     IntentExpiredError,
     IntentMismatchError,
@@ -23,9 +23,13 @@ from .models import (
     ProxmoxActionExecuteResponse,
     ProxmoxActionPreviewRequest,
     ProxmoxActionPreviewResponse,
+    ProxmoxBackupsResponse,
+    ProxmoxDisksResponse,
+    ProxmoxGuestAgentResponse,
     ProxmoxGuestsResponse,
     ProxmoxOverviewResponse,
     ProxmoxRrdResponse,
+    ProxmoxSnapshotsResponse,
     ProxmoxStorageResponse,
     ProxmoxSyslogResponse,
     ProxmoxTaskLogResponse,
@@ -96,6 +100,38 @@ def _register_inventory_routes(router: APIRouter, plugin: Plugin) -> None:
             lambda: plugin.require_service().get_guest_rrd(node, kind, vmid, timeframe)
         )
 
+    @router.get("/nodes/{node}/{kind}/{vmid}/snapshots", response_model=ProxmoxSnapshotsResponse)
+    async def get_guest_snapshots(
+        node: str,
+        kind: GuestKind,
+        vmid: int,
+    ) -> ProxmoxSnapshotsResponse:
+        return await _run_service_call(
+            lambda: plugin.require_service().get_guest_snapshots(node, kind, vmid)
+        )
+
+    @router.get("/nodes/{node}/backups", response_model=ProxmoxBackupsResponse)
+    async def get_node_backups(
+        node: str,
+        stale_hours: Annotated[int, Query(ge=1, le=720)] = 48,
+    ) -> ProxmoxBackupsResponse:
+        return await _run_service_call(
+            lambda: plugin.require_service().get_node_backups(node, stale_hours=stale_hours)
+        )
+
+    @router.get("/nodes/{node}/disks", response_model=ProxmoxDisksResponse)
+    async def get_node_disks(node: str) -> ProxmoxDisksResponse:
+        return await _run_service_call(lambda: plugin.require_service().get_node_disks(node))
+
+    @router.get("/nodes/{node}/qemu/{vmid}/agent-info", response_model=ProxmoxGuestAgentResponse)
+    async def get_guest_agent_info(
+        node: str,
+        vmid: int,
+    ) -> ProxmoxGuestAgentResponse:
+        return await _run_service_call(
+            lambda: plugin.require_service().get_guest_agent_info(node, vmid)
+        )
+
 
 def _register_task_routes(router: APIRouter, plugin: Plugin) -> None:
     @router.get("/nodes/{node}/tasks", response_model=ProxmoxTasksResponse)
@@ -131,7 +167,7 @@ def _register_action_and_ws_routes(router: APIRouter, plugin: Plugin) -> None:
         kind: GuestKind,
         vmid: int,
         body: ProxmoxActionPreviewRequest,
-        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+        principal: Annotated[ManagementPrincipal, Depends(require_operator)],
     ) -> ProxmoxActionPreviewResponse:
         return await _run_service_call(
             lambda: plugin.require_service().preview_action(
@@ -140,6 +176,10 @@ def _register_action_and_ws_routes(router: APIRouter, plugin: Plugin) -> None:
                 kind=kind,
                 vmid=vmid,
                 action=body.action,
+                snapname=body.snapname,
+                description=body.description,
+                include_ram=body.include_ram,
+                principal=principal,
             )
         )
 
@@ -152,7 +192,7 @@ def _register_action_and_ws_routes(router: APIRouter, plugin: Plugin) -> None:
         kind: GuestKind,
         vmid: int,
         body: ProxmoxActionExecuteRequest,
-        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+        principal: Annotated[ManagementPrincipal, Depends(require_operator)],
     ) -> ProxmoxActionExecuteResponse:
         return await _run_service_call(
             lambda: plugin.require_service().execute_action(
@@ -161,6 +201,7 @@ def _register_action_and_ws_routes(router: APIRouter, plugin: Plugin) -> None:
                 kind=kind,
                 vmid=vmid,
                 token=body.token,
+                principal=principal,
             )
         )
 
@@ -169,7 +210,7 @@ def _register_action_and_ws_routes(router: APIRouter, plugin: Plugin) -> None:
         websocket: WebSocket,
         node: str,
         vmid: int,
-        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+        principal: Annotated[ManagementPrincipal, Depends(require_admin)],
     ) -> None:
         await handle_lxc_terminal(
             plugin=plugin,
@@ -177,6 +218,7 @@ def _register_action_and_ws_routes(router: APIRouter, plugin: Plugin) -> None:
             sessions=plugin.require_sessions(),
             ws_connect=plugin.ws_connect,
             websocket=websocket,
+            principal=principal,
             actor=principal.identity,
             node=node,
             vmid=vmid,
