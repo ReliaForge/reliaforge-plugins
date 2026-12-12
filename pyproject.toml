@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reliaforge-plugins"
-version = "0.2.0"
+version = "0.2.1"
 description = "Official infrastructure, observability, GitOps, and audit plugins for ReliaForge."
 readme = "README.md"
 requires-python = ">=3.11"

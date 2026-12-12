@@ -18,6 +18,8 @@ docker compose -f deploy/compose.yaml up -d
 docker pull ghcr.io/reliaforge/reliaforge:latest
 ```
 
+要让每次部署都使用同一份镜像，请固定[发布说明](https://github.com/ReliaForge/reliaforge-plugins/releases)中的镜像摘要。从 v0.2.1 起，`X.Y.Z`、`vX.Y.Z` 和 `sha-<short-commit>` 三个标签应指向同一摘要。可执行 `docker buildx imagetools inspect ghcr.io/reliaforge/reliaforge:0.2.1` 核对。若摘要不符，请暂停部署并检查发布工作流。`latest` 跟随最新稳定版。
+
 容器在 `8000` 端口提供控制台页面、FastAPI 后端与全部九个官方插件。对外暴露前，请设置不少于 32 位字符的 `RELIAFORGE_PROXY_SHARED_SECRET`，并在 `RELIAFORGE_PROXY_TRUSTED_NETWORKS` 中填写反代所在网段。
 
 ## 内置插件

@@ -9,39 +9,43 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+# Keep the three source trees fixed across tests, image builds and reruns.
+env:
+  BACKEND_SHA: "6af21b2b8c9b88fe32b0386fc61cd4ab0ac3b9ba"
+  FRONTEND_SHA: "ff18ba4a5d6e4db66d671271f4cd2f246d6131b8"
 
 jobs:
   quality:
     name: Python and UI Checks
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout reliaforge-backend
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: ReliaForge/reliaforge-backend
+          ref: ${{ env.BACKEND_SHA }}
           path: reliaforge-backend
-
-      - name: Checkout reliaforge-frontend
-        uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@v7
         with:
           repository: ReliaForge/reliaforge-frontend
+          ref: ${{ env.FRONTEND_SHA }}
           path: reliaforge-frontend
-
-      - name: Checkout reliaforge-plugins
-        uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@v7
         with:
           path: reliaforge-plugins
+          persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
       - name: Build and test plugin UI workspaces
         working-directory: reliaforge-plugins
         run: |
-          npm install --no-audit --no-fund
+          npm ci --ignore-scripts
+          npm audit --audit-level=high
           npm run typecheck
           npm run test
           npm run build
@@ -61,32 +65,39 @@ jobs:
           uv run --no-sync pytest
           uv run --no-sync python scripts/check_open_source_hygiene.py .
 
-  publish-ghcr:
-    name: Build, Smoke-Test, and Push GHCR Image
-    needs: quality
-    if: github.event_name != 'pull_request'
+  image:
+    name: Build and smoke-test suite
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout reliaforge-backend
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: ReliaForge/reliaforge-backend
+          ref: ${{ env.BACKEND_SHA }}
           path: reliaforge-backend
-
-      - name: Checkout reliaforge-frontend
-        uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@v7
         with:
           repository: ReliaForge/reliaforge-frontend
+          ref: ${{ env.FRONTEND_SHA }}
           path: reliaforge-frontend
-
-      - name: Checkout reliaforge-plugins
-        uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@v7
         with:
           path: reliaforge-plugins
+          persist-credentials: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Check suite versions
+        id: suite
+        working-directory: reliaforge-plugins
+        run: |
+          version=$(python3 -c 'from scripts.release_image import release_version; print(release_version())')
+          test "$version" = "$(jq -r .version ../reliaforge-frontend/package.json)"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - uses: docker/setup-buildx-action@v3
       - name: Build image for smoke test
         uses: docker/build-push-action@v6
         with:
@@ -94,11 +105,19 @@ jobs:
           file: reliaforge-plugins/deploy/Dockerfile
           load: true
           tags: ghcr.io/reliaforge/reliaforge:smoke
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.suite.outputs.version }}
+            dev.reliaforge.backend.revision=${{ env.BACKEND_SHA }}
+            dev.reliaforge.frontend.revision=${{ env.FRONTEND_SHA }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Smoke-test single-container console and API
+        env:
+          VERSION: ${{ steps.suite.outputs.version }}
         run: |
+          trap 'docker rm -f rf-smoke' EXIT
           docker run -d --name rf-smoke --network host \
             -e RELIAFORGE_ENVIRONMENT=production \
             -e RELIAFORGE_HOST=127.0.0.1 \
@@ -109,41 +128,51 @@ jobs:
             -e RELIAFORGE_OPS_AUDIT_DB_PATH=/tmp/rf-smoke-audit.sqlite3 \
             ghcr.io/reliaforge/reliaforge:smoke
 
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/api/v1/live >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-
-          STATUS_JSON="$(curl -fsS http://127.0.0.1:8000/api/v1/status)"
-          echo "$STATUS_JSON"
-          echo "$STATUS_JSON" | grep -q '"total":9'
-          echo "$STATUS_JSON" | grep -q '"error":0'
-          ME_JSON="$(curl -fsS \
+          curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/v1/ready
+          curl -fsS http://127.0.0.1:8000/api/v1/status | tee status.json
+          jq -e --arg v "$VERSION" '.version == $v and .plugins.total == 9 and .plugins.error == 0' status.json
+          curl -fsS \
             -H 'X-ReliaForge-Identity: smoke@example.com' \
             -H 'X-ReliaForge-Proxy-Secret: replace-smoke-test-32char-secret-value!!' \
-            http://127.0.0.1:8000/api/v1/me)"
-          echo "$ME_JSON"
-          echo "$ME_JSON" | grep -q '"role":"admin"'
+            http://127.0.0.1:8000/api/v1/me | jq -e '.role == "admin"'
           curl -fsS http://127.0.0.1:8000/ | grep -qi '<!doctype html>'
-          docker rm -f rf-smoke
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - name: Save the tested image for release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: docker save -o suite.tar ghcr.io/reliaforge/reliaforge:smoke
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: tested-suite
+          path: suite.tar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  publish-ghcr:
+    name: Publish verified version to GHCR
+    needs: [quality, image]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: reliaforge-ghcr
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tested-suite
+      - run: docker load -i suite.tar
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push ghcr.io/reliaforge/reliaforge tags
-        run: |
-          SHORT_SHA="${GITHUB_SHA::7}"
-          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:latest
-          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:0.2.0
-          docker tag ghcr.io/reliaforge/reliaforge:smoke ghcr.io/reliaforge/reliaforge:v0.2.0
-          docker tag ghcr.io/reliaforge/reliaforge:smoke "ghcr.io/reliaforge/reliaforge:sha-${SHORT_SHA}"
-          docker push ghcr.io/reliaforge/reliaforge:latest
-          docker push ghcr.io/reliaforge/reliaforge:0.2.0
-          docker push ghcr.io/reliaforge/reliaforge:v0.2.0
-          docker push "ghcr.io/reliaforge/reliaforge:sha-${SHORT_SHA}"
+      - name: Publish by digest and verify public tags
+        run: python3 scripts/release_image.py

@@ -18,6 +18,8 @@ Or pull the image directly:
 docker pull ghcr.io/reliaforge/reliaforge:latest
 ```
 
+For a repeatable deployment, use the image digest in the [release notes](https://github.com/ReliaForge/reliaforge-plugins/releases). All three version tags (`X.Y.Z`, `vX.Y.Z` and `sha-<short-commit>`) should resolve to that digest starting with v0.2.1. Check with `docker buildx imagetools inspect ghcr.io/reliaforge/reliaforge:0.2.1`. If the digest differs, stop the rollout and check the release workflow. The `latest` tag follows the newest stable release.
+
 The container serves the frontend console, FastAPI backend, and all nine official plugins on port `8000`. Set a 32+ character `RELIAFORGE_PROXY_SHARED_SECRET` and your reverse proxy network in `RELIAFORGE_PROXY_TRUSTED_NETWORKS` before exposing it.
 
 ## Included plugins

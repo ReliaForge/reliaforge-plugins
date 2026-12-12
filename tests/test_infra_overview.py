@@ -496,7 +496,11 @@ def test_infra_overview_isolates_timeout_and_failing_provider(
     _configure_overview_env(monkeypatch, timeout_seconds="0.15")
     isolated_root = tmp_path / "isolated_plugins"
     isolated_root.mkdir()
-    shutil.copytree(PLUGINS_ROOT / "infra_overview", isolated_root / "infra_overview")
+    shutil.copytree(
+        PLUGINS_ROOT / "infra_overview",
+        isolated_root / "infra_overview",
+        ignore=shutil.ignore_patterns("node_modules", "__pycache__"),
+    )
     _write_stub_providers(
         isolated_root,
         k8s_delay_seconds=3.0,

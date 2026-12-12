@@ -838,6 +838,10 @@ async def _local_k8s_exec_server(
             parsed = urlsplit(conn.request.path)
             captured_query.update(parse_qs(parsed.query))
 
+        # Let the client finish its initial resize before the v4 peer can close.
+        initial_frame = await asyncio.wait_for(conn.recv(), timeout=2)
+        assert isinstance(initial_frame, bytes)
+        received_frames.append(initial_frame)
         await conn.send(b"\x01stdout-hello")
         await conn.send(b"\x02stderr-warn")
         if emit_exit_status:
@@ -991,6 +995,7 @@ def test_kubernetes_pod_exec_v5_v4_channels_guards_and_stop_1001(
             emit_exit_status=True,
         )
         assert v4_events == [b"stdout-hello", b"stderr-warn", {"type": "exit", "code": 42}]
+        assert v4_frames[0] == v5_frames[0]
         assert b"\xff\x00" not in v4_frames
 
         # Fail-closed audit when ops_audit stops -> WS 1013
